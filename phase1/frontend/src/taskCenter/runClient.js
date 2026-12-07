@@ -125,6 +125,7 @@ export function observeRun(
     onStages,
     onTransport,
     onError,
+    onQueued,
     delay = 450,
     io = requestJSON,
     subscribe = subscribeMapStatus,
@@ -136,8 +137,9 @@ export function observeRun(
   let stopSocket = () => {};
   const apply = (row) => {
     verifyRun(row, initial);
-    if (controller.signal.aborted || (terminal(current.status) && current.status !== row.status))
-      return;
+    if (controller.signal.aborted) return;
+    if (row.status === 'queued') onQueued?.(row.payload.updated_at_utc);
+    if (terminal(current.status) && current.status !== row.status) return;
     if (
       row.payload.updated_at_utc < current.payload.updated_at_utc ||
       (current.status === 'running' && row.status === 'queued')
@@ -163,7 +165,7 @@ export function observeRun(
     if (!controller.signal.aborted && (!terminal(current.status) || !stageProof))
       timer = setTimeout(poll, stageProof ? delay : Math.max(delay, 1000));
   }
-  if (!terminal(initial.status)) {
+  if (!terminal(initial.status) || onQueued) {
     try {
       stopSocket = subscribe(initial, { onStatus: apply, onState: onTransport });
     } catch {

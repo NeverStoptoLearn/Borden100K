@@ -563,7 +563,9 @@ function openEvaluation() {
               run.spatial.surface
                 ? researchMode
                   ? 'UTM 17N · view_only · DISPLAY-ONLY SURFACE'
-                  : 'Synthetic · view_only · ' + run.spatial.georeferenceStatus
+                  : run.dynamicReplay
+                    ? 'Service Local · view_only'
+                    : 'Synthetic · view_only · ' + run.spatial.georeferenceStatus
                 : 'Hydro Local · 独立地下视图'
             }}</span>
             <span>{{ run.profile }} · {{ run.geometry.cells.length }} 个有效单元</span>

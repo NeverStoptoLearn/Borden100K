@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import PlanningPanel from '../PlanningPanel.vue';
 import ScenePreview from '../ScenePreview.vue';
+import { modeOfRun } from '../runSelection';
 import { identity, latestRequests, requestJSON, selectedPackage } from '../sceneClient';
 import {
   cancelRun,
@@ -59,6 +60,7 @@ const verificationError = ref('');
 const transport = ref('—');
 const cancelPending = ref(false);
 const queueWarning = ref('');
+const submittedAt = ref(null);
 const source = ref('release');
 const sceneRequests = latestRequests();
 const frozenRequests = latestRequests();
@@ -250,6 +252,8 @@ function openRun(row) {
   verificationError.value = '';
   transport.value = 'HTTP';
   queueWarning.value = '';
+  verification.value = false;
+  submittedAt.value = row.status === 'queued' ? row.payload.updated_at_utc : null;
   cancelPending.value = false;
   queueStart = performance.now();
   const url = new URL(location.href);
@@ -258,6 +262,9 @@ function openRun(row) {
     history.replaceState(history.state, '', url.pathname + url.search);
   }
   stopObserver = observeRun(row, {
+    onQueued(time) {
+      submittedAt.value ??= time;
+    },
     onStatus(fresh) {
       status.value = fresh;
       if (fresh.status === 'queued' && performance.now() - queueStart > 3500)
@@ -530,10 +537,12 @@ onUnmounted(() => {
             <dd>{{ status.scenario_id }} · v{{ status.scenario_version }}</dd>
             <dt>参数</dt>
             <dd>{{ status.parameter_version }}</dd>
+            <dt>提交时间</dt>
+            <dd>{{ submittedAt ?? '排队事件未取得' }}</dd>
             <dt>更新时间</dt>
             <dd>{{ status.payload.updated_at_utc }}</dd>
-            <dt v-if="result?.mode">工况</dt>
-            <dd v-if="result?.mode">{{ result.mode }}</dd>
+            <dt>工况</dt>
+            <dd>{{ result?.mode ?? modeOfRun(status) ?? '未登记' }}</dd>
           </dl>
           <p v-if="queueWarning" role="status">{{ queueWarning }}</p>
           <p v-if="status.error" role="alert">

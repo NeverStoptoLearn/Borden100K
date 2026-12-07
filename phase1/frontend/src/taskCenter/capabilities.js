@@ -14,7 +14,11 @@ const failureKeys = ['MAP_REPLAY', 'HYDRO3D', 'TWIN3D', 'DYNAMIC_TWIN3D', 'EVALU
 export async function assessRun(status, scene, { signal } = {}) {
   const started = performance.now();
   try {
-    const replay = await loadReleaseTwin(status.run_id, { scene, signal });
+    const replay = await loadReleaseTwin(status.run_id, {
+      scene,
+      signal,
+      allowVisualizationFailure: true,
+    });
     const model = prepareMapReplay(replay);
     const link = makeHydroLink(replay);
     const mode = replay.status.payload.mode ?? modeOfRun(replay.status);
@@ -31,7 +35,8 @@ export async function assessRun(status, scene, { signal } = {}) {
       ),
     };
     try {
-      if (!replay.publication) throw Error('当前运行未发布独立可视化身份');
+      if (!replay.publication)
+        throw Error(replay.publicationError ?? '当前运行未发布独立可视化身份');
       capabilities.TWIN3D = available(hydroLinkHref(link, 'twin3d'), '打开综合三维');
       if (mode !== 'no_pump') {
         releaseReplay(replay, model);

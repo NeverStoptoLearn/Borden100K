@@ -115,6 +115,14 @@ remain separate processes. The development proxy above is a Vite dev-server
 setting; a production host must also forward `/api` and its WebSocket connections
 to the API on the same origin.
 
+## Task workbench
+
+Open `/?view=task-center` on the release frontend to review the scene, freeze
+the task configuration and submit to the existing worker. After completion,
+select the run to open its map, groundwater results, dynamic 3D replay or
+comparison with a compatible no-pump baseline.
+See the [workbench guide](development/twin3d-v2.3.md) for scene capabilities,
+the maintenance execution setting and research archive access.
 ## Task inputs
 
 - `source_identification`: use `prepare` to generate `observations.npz` and its

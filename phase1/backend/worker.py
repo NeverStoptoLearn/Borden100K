@@ -245,12 +245,17 @@ class Worker:
             write(base / 'error.json', dict(error=error, traceback=traceback.format_exc()))
             self.log(ident, error['message'], 'ERROR')
             # Engine termination/confirmation has completed in execute.finally.
-            self.store.transition(ident, state, error, artifacts=self.diagnostics(ident))
+            # Keep the admission code in the diagnostic and the status valid under phase1-v1.
+            status_error = error
+            if error['code'] == 'STORAGE_CAPACITY_BLOCKED':
+                status_error = dict(error, code='INVALID_INPUT',
+                                    message=f"STORAGE_CAPACITY_BLOCKED: {error['message']}")
+            self.store.transition(ident, state, status_error, artifacts=self.diagnostics(ident))
             with self.store.connect() as db:
                 from .core import status
                 pending = list(db.execute("SELECT stage,body FROM stages WHERE run_id=? AND state='running'", (ident,)))
                 for stage in pending:
-                    body = status(json.loads(stage['body']), state, 'running', error=error)
+                    body = status(json.loads(stage['body']), state, 'running', error=status_error)
                     db.execute('UPDATE stages SET state=?,body=? WHERE run_id=? AND stage=?', (state, dump(body), ident, stage['stage']))
         return True
 

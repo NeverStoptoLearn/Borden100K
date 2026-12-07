@@ -46,7 +46,9 @@ try {
   await page.getByLabel('历史运行').selectOption(runId, { timeout: 20000 });
   const runRow = page.locator('[data-run-id="' + runId + '"][data-status="succeeded"]');
   await runRow.waitFor();
+  const capabilityStart = performance.now();
   const href = await resultLink('播放新 Run 动态三维').getAttribute('href', { timeout: 30000 });
+  const capabilityMs = performance.now() - capabilityStart;
   assert.equal(new URL(href, host).searchParams.get('hydro_run'), runId);
   await capture('07-new-run-capabilities');
   await resultLink('打开区域地图').click();
@@ -83,6 +85,18 @@ try {
   const samples = await page.getByLabel('实际车辆样本').count();
   assert(samples > 0, 'Same-run SUMO samples must be visible in the vehicle panel');
   await capture('10-new-run-traffic');
+  await lastAccepted(event.vehicle_arrival_s - 1);
+  assert.ok(
+    await page.getByLabel('实际车辆样本').locator('xpath=self::*[@data-local="true"]').count(),
+  );
+  const renderer = await page.locator('[data-static-vehicles]').evaluate((node) => ({
+    vehicles: Number(node.dataset.staticVehicles),
+    buffers: Number(node.dataset.buffers),
+    drawCalls: Number(node.dataset.drawCalls),
+    frameMs: Number(node.dataset.frameMs),
+  }));
+  assert.ok(renderer.vehicles > 0);
+  await capture('17-vehicles-in-local-model');
   await lastAccepted(event.pump_start_s + 30);
   await page.locator('[data-task][data-pump-active="true"]').first().waitFor();
   await capture('11-new-run-pump');
@@ -92,9 +106,12 @@ try {
   await capture('12-new-run-native-frame');
   await taskBack();
 
+  const comparisonStart = performance.now();
   await resultLink('与真实无处置基线比较').click();
   const evalClock = page.getByLabel('评价时钟');
   await evalClock.waitFor({ timeout: 30000 });
+  await page.getByText('Service Local · 地面展示映射', { exact: true }).waitFor();
+  const comparisonMs = performance.now() - comparisonStart;
   assert.equal(await evalClock.getAttribute('data-right-id'), runId);
   await lastAccepted(315360000);
   const metrics = await page
@@ -113,9 +130,32 @@ try {
   assert.ok(Math.abs(mass('reference_mg_L') - report.metrics.reference.dissolved_mass_kg) < 1e-6);
   assert.ok(Math.abs(mass('treated_mg_L') - report.metrics.treated.dissolved_mass_kg) < 1e-6);
   await writeFile(join(directory, 'phase1-comparison.json'), JSON.stringify(report, null, 2));
+  const csvEvent = page.waitForEvent('download');
+  await page.getByRole('button', { name: /CSV/ }).click();
+  const csv = await readFile(await (await csvEvent).path(), 'utf8');
+  assert.match(csv, /cell_id/);
+  assert.ok(csv.includes(report.reference.npz_sha256));
+  await writeFile(join(directory, 'phase1-comparison.csv'), csv);
   await capture('13-new-run-evaluation');
   await taskBack();
   await runRow.waitFor();
+  const artifact = run.artifacts.find((row) => row.role === 'concentration');
+  const artifactPath = '**' + runPath + '/artifacts/' + artifact.artifact_id;
+  for (const [kind, response] of [
+    [
+      'missing',
+      { status: 404, body: JSON.stringify({ error: { message: 'isolated missing artifact' } }) },
+    ],
+    ['wrong-sha', { status: 200, body: 'isolated altered NPZ' }],
+  ]) {
+    await page.route(artifactPath, (route) => route.fulfill(response));
+    await page.reload();
+    await panel.getByText('HYDRO3D · BLOCKED', { exact: true }).waitFor();
+    await capture('artifact-' + kind);
+    await page.unroute(artifactPath);
+  }
+  await page.reload();
+  await resultLink('打开地下科学').waitFor();
   assert.deepEqual(faults, []);
   await writeFile(
     join(directory, 'phase1-replay-proof.json'),
@@ -127,6 +167,9 @@ try {
         pumpStart: event.pump_start_s,
         metrics,
         screenshots,
+        renderer,
+        capabilityMs,
+        comparisonMs,
       },
       null,
       2,

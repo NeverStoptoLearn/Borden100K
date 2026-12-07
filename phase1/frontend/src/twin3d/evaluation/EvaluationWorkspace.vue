@@ -150,8 +150,10 @@ const tasks = computed(() => pair.value?.right.business ?? []);
 const horizon = computed(() => archive.value?.context.horizon ?? 0);
 const events = computed(() => replayEvents(tasks.value, horizon.value));
 const nativeTimes = computed(() => pair.value?.clock.map((row) => row.seconds) ?? []);
-const deploymentEnd = computed(() =>
-  Math.max(0, ...tasks.value.map(({ event }) => event.pump_start_s)),
+const deploymentEnd = computed(
+  () =>
+    archive.value?.dynamic?.trafficEnd ??
+    Math.max(0, ...tasks.value.map(({ event }) => event.pump_start_s)),
 );
 const taskStates = computed(() =>
   frame.value && pair.value
@@ -457,7 +459,9 @@ async function selectFromTable(id) {
             <div class="evaluation-scene-label">
               <strong>{{ panel.title }}</strong
               ><span>共同原生采样 {{ common.seconds }} s</span>
-              <span v-if="panel.canvasMode === 'combined'">UTM 17N · 地面展示映射</span>
+              <span v-if="panel.canvasMode === 'combined'"
+                >{{ archive.release ? 'Service Local' : 'UTM 17N' }} · 地面展示映射</span
+              >
             </div>
             <div class="evaluation-scale">
               <div>
@@ -714,6 +718,7 @@ async function selectFromTable(id) {
       <ReplayTimeline
         :inert="pending"
         :state="replay"
+        :release="Boolean(archive.release)"
         :events="events"
         :native-times="nativeTimes"
         :horizon="horizon"
