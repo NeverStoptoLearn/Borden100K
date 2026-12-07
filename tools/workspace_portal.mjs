@@ -8,6 +8,7 @@ const staticFiles = {
   '/': ['workspace_portal.html', 'text/html; charset=utf-8'],
   '/workspace_portal.css': ['workspace_portal.css', 'text/css; charset=utf-8'],
   '/workspace_portal.js': ['workspace_portal.js', 'text/javascript; charset=utf-8'],
+  '/workspace_split.mjs': ['workspace_split.mjs', 'text/javascript; charset=utf-8'],
 };
 const upstreamOptions = {
   surface: { type: 'string', default: 'http://127.0.0.1:5189' },

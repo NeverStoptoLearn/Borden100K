@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef } from 'vue';
 import { identity, latestRequests, requestJSON } from '../sceneClient';
 import { loadHydroRun } from './hydroRun';
-import { loadResearchHydro } from './researchHydro';
+import { loadResearchHydro, researchArchive, researchFrameIndex } from './researchHydro';
 import modelConfig from '../../../../borden3d_config.json';
 import HydroViewport from './HydroViewport.vue';
 import HydroSection from './HydroSection.vue';
@@ -16,6 +16,10 @@ import { createDisplayScale, DEFAULT_LOG_REFERENCE_MG_L } from './displayScale';
 
 const pageQuery = new URLSearchParams(location.search);
 const archiveAvailable = pageQuery.get('research_archive') === 'v8';
+const embedded = archiveAvailable && pageQuery.get('embedded') === 'split';
+const requestedSeconds = Number(pageQuery.get('scenario_s') ?? 0);
+const replaySeconds = ref(Number.isFinite(requestedSeconds) ? Math.max(0, requestedSeconds) : 0);
+const inspectorOpen = ref(false);
 const sourceMode = ref(archiveAvailable ? 'research' : 'release');
 const scenes = ref([]);
 const sceneId = ref('');
@@ -268,6 +272,14 @@ const timelineTicks = computed(() => {
 const relativeDay = computed(() =>
   data.value ? time.value - data.value.axis.reference_model_day : null,
 );
+const sampleSeconds = computed(() =>
+  Math.round((time.value - researchArchive.referenceDay) * 86400),
+);
+function clockLabel(seconds) {
+  return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+    .map((part) => String(part).padStart(2, '0'))
+    .join(':');
+}
 function frameTickLabel(day) {
   if (!data.value.research) return number(day);
   const offset = day - data.value.axis.reference_model_day;
@@ -281,6 +293,25 @@ const label = (id) => (id === 'synthetic_multiterrain_100k' ? '多地形合成�
 function goFrame(index) {
   if (Number.isInteger(index) && index >= 0 && index < data.value?.concentration.times_day.length) {
     frameIndex.value = index;
+  }
+}
+
+function followReplayClock(event) {
+  if (event.origin !== location.origin || event.source !== window.top) return;
+  const message = event.data;
+  const seconds = message?.scenarioSeconds;
+  if (
+    message?.type !== 'borden-hydro-clock' ||
+    message.runId !== researchArchive.runId ||
+    message.evaluationId !== researchArchive.evaluationId ||
+    !Number.isFinite(seconds) ||
+    seconds < 0 ||
+    seconds > researchArchive.horizon
+  )
+    return;
+  replaySeconds.value = seconds;
+  if (data.value?.research) {
+    goFrame(researchFrameIndex(data.value.concentration.times_day, seconds));
   }
 }
 
@@ -361,14 +392,19 @@ async function chooseResearch() {
   data.value = null;
   error.value = '';
   try {
-    const raw = pageQuery.get('scenario_s');
-    const seconds = raw && Number.isFinite(Number(raw)) ? Math.max(0, Number(raw)) : 0;
-    const run = await loadResearchHydro({ signal: tx.signal, scenarioSeconds: seconds });
+    const run = await loadResearchHydro({
+      signal: tx.signal,
+      scenarioSeconds: replaySeconds.value,
+    });
     if (!tx.current()) return;
     sceneId.value = run.research.scenarioId;
     version.value = run.research.scenarioVersion;
     runId.value = run.status.run_id;
-    showRun(run, run.initialFrameIndex);
+    const index = embedded
+      ? researchFrameIndex(run.concentration.times_day, replaySeconds.value)
+      : run.initialFrameIndex;
+    showRun(run, index);
+    if (embedded) window.top.postMessage({ type: 'borden-hydro-ready' }, location.origin);
   } catch (cause) {
     if (tx.current()) error.value = cause.message;
   } finally {
@@ -416,13 +452,31 @@ function chooseSource() {
   if (sourceMode.value === 'research') return chooseResearch();
   return chooseRelease();
 }
-onMounted(chooseSource);
-onUnmounted(() => requests.cancel());
+onMounted(() => {
+  if (embedded) window.addEventListener('message', followReplayClock);
+  chooseSource();
+});
+onUnmounted(() => {
+  requests.cancel();
+  if (embedded) window.removeEventListener('message', followReplayClock);
+});
 </script>
 
 <template>
-  <div class="hydro-workbench">
-    <header class="hydro-toolbar">
+  <div class="hydro-workbench" :class="{ 'hydro-embedded': embedded }">
+    <header v-if="embedded" class="hydro-split-heading">
+      <div class="hydro-title"><strong>地下科学视图</strong><span>处置浓度</span></div>
+      <button
+        v-if="data"
+        type="button"
+        :aria-expanded="inspectorOpen"
+        aria-controls="hydro-controls"
+        @click="inspectorOpen = !inspectorOpen"
+      >
+        图层与查询
+      </button>
+    </header>
+    <header v-else class="hydro-toolbar">
       <div class="hydro-title"><strong>Borden100K</strong><span>三维科学剖切</span></div>
       <div class="hydro-run-pickers">
         <label v-if="archiveAvailable"
@@ -570,7 +624,10 @@ onUnmounted(() => requests.cancel());
                 {{ data.research ? 'Borden 参考场景' : label(sceneId) }}
                 <span>v{{ version }} · {{ data.profile }}</span>
               </p>
-              <p>{{ activePreset.label }} · Model day {{ time }} · 垂向 ×{{ verticalScale }}</p>
+              <p>
+                {{ embedded ? '' : activePreset.label + ' · ' }}Model day
+                {{ embedded ? time.toFixed(5) : time }} · 垂向 ×{{ verticalScale }}
+              </p>
               <p>
                 {{
                   data.research
@@ -610,7 +667,12 @@ onUnmounted(() => requests.cancel());
               >
                 聚焦污染区
               </button>
-              <button type="button" :disabled="selected === null" @click="viewport?.focus('cell')">
+              <button
+                v-if="!embedded"
+                type="button"
+                :disabled="selected === null"
+                @click="viewport?.focus('cell')"
+              >
                 聚焦选中单元
               </button>
             </div>
@@ -642,7 +704,12 @@ onUnmounted(() => requests.cancel());
             </div>
           </div>
         </div>
-        <aside class="hydro-inspector" aria-label="科学剖切控制">
+        <aside
+          v-show="!embedded || inspectorOpen"
+          id="hydro-controls"
+          class="hydro-inspector"
+          aria-label="科学剖切控制"
+        >
           <section v-if="!sectionOpen" class="inspector-group">
             <h2>图层</h2>
             <div class="hydro-switches">
@@ -925,7 +992,7 @@ onUnmounted(() => requests.cancel());
       </div>
     </section>
 
-    <footer v-if="data" class="hydro-frames" aria-label="原生模型时间">
+    <footer v-if="data && !embedded" class="hydro-frames" aria-label="原生模型时间">
       <div class="hydro-frame-buttons">
         <button type="button" :disabled="frameIndex === 0" @click="goFrame(frameIndex - 1)">
           上一帧
@@ -967,6 +1034,20 @@ onUnmounted(() => requests.cancel());
           }}{{ relativeDay }} d</span
         ></output
       >
+    </footer>
+    <footer v-else-if="data" class="hydro-split-clock">
+      <output
+        aria-label="地上地下联动时间"
+        :data-run-id="data.status.run_id"
+        :data-evaluation-id="data.research.evaluationId"
+        :data-scenario-seconds="replaySeconds"
+        :data-native-frame="frameIndex"
+        :data-sample-seconds="sampleSeconds"
+        :data-model-day="time"
+      >
+        <span>联合回放 {{ clockLabel(Math.floor(replaySeconds)) }}</span>
+        <span>原生浓度 {{ clockLabel(sampleSeconds) }}</span>
+      </output>
     </footer>
   </div>
 </template>
@@ -1483,5 +1564,74 @@ onUnmounted(() => requests.cancel());
   .hydro-frames {
     gap: 8px;
   }
+}
+.hydro-embedded .hydro-split-heading {
+  height: auto;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  background: #132635;
+  border-bottom: 1px solid var(--line);
+}
+.hydro-embedded .hydro-title {
+  flex-wrap: wrap;
+}
+.hydro-embedded .hydro-layout {
+  position: relative;
+  display: block;
+  height: 100%;
+  min-height: 0;
+}
+.hydro-embedded .hydro-primary {
+  height: 100%;
+  min-height: 0;
+}
+.hydro-embedded .hydro-presets {
+  gap: 3px;
+  padding: 5px 7px;
+}
+.hydro-embedded .hydro-presets button,
+.hydro-embedded .hydro-camera :is(button, select) {
+  min-height: 25px;
+  padding: 3px 6px;
+  font-size: 11px;
+}
+.hydro-embedded .hydro-presets .hydro-section-toggle {
+  margin-left: 0;
+}
+.hydro-embedded .hydro-camera {
+  top: 8px;
+  right: 8px;
+  max-width: calc(100% - 16px);
+}
+.hydro-embedded .hydro-context {
+  top: 42px;
+  left: 8px;
+}
+.hydro-embedded .hydro-inspector {
+  display: block;
+  padding: 0;
+  position: absolute;
+  inset: 0 0 0 auto;
+  z-index: 2;
+  width: min(320px, 100%);
+  border-left: 1px solid var(--line);
+  box-shadow: -12px 0 25px #040b11aa;
+}
+.hydro-embedded .hydro-split-clock {
+  padding: 6px 10px;
+  background: #122332;
+  border-top: 1px solid var(--line);
+}
+.hydro-split-clock output {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 9px;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 </style>

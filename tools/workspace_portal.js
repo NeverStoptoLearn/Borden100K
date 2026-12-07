@@ -1,9 +1,12 @@
+import { connectSurfaceSplit, readSurfaceReplay } from './workspace_split.mjs';
+
 const frames = Object.fromEntries(['surface', 'science'].map(id => [id, document.getElementById(id)]));
 const buttons = [...document.querySelectorAll('button[data-workspace]')];
 const label = document.getElementById('workspace-source');
 const error = document.getElementById('workspace-error');
 let current;
 let config;
+let surfaceSplit;
 
 function pauseSurface() {
   const page = frames.surface.contentDocument;
@@ -13,14 +16,8 @@ function pauseSurface() {
 
 function scienceSource() {
   const url = new URL(config.science, location.origin);
-  const page = frames.surface.contentDocument;
-  const solution = page?.querySelector('select[aria-label="方案"]');
-  const timeline = page?.querySelector('input[aria-label="统一时间轴"]');
-  const run = page?.querySelector('.dt-timeline-meta')?.textContent;
-  if (config.archiveRun && run?.includes(config.archiveRun.slice(0, 8)) &&
-      solution?.value === 'eval-0000' && timeline && !timeline.disabled) {
-    url.searchParams.set('scenario_s', timeline.value);
-  }
+  const replay = readSurfaceReplay(frames.surface.contentDocument, config.archiveRun);
+  if (replay) url.searchParams.set('scenario_s', replay.scenarioSeconds);
   return url.pathname + url.search;
 }
 
@@ -41,6 +38,7 @@ function show(workspace) {
   }
   label.textContent = workspace === 'surface' ? 'Borden v8 · 原研究版联合回放' : 'V1.1 · 地下科学工作台';
   current = workspace;
+  surfaceSplit?.setActive(workspace === 'surface');
   const url = new URL(location.href);
   if (workspace === 'science') url.searchParams.set('workspace', workspace);
   else url.searchParams.delete('workspace');
@@ -49,6 +47,14 @@ function show(workspace) {
 
 function connectLinks(workspace, frame) {
   const page = frame.contentDocument;
+  if (workspace === 'surface') {
+    surfaceSplit?.disconnect();
+    surfaceSplit = null;
+    if (page?.body && config?.archiveRun) {
+      surfaceSplit = connectSurfaceSplit({ page, archiveRun: config.archiveRun });
+      surfaceSplit.setActive(current === 'surface');
+    }
+  }
   if (!page) return;
   page.addEventListener('click', event => {
     const link = event.target.closest?.('a[href]');
