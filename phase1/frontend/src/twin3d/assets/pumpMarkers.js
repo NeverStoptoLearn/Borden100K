@@ -4,7 +4,8 @@ import { inLocalRange } from '../replay/replayEvents';
 export function buildPumpMarkers(parent, spatial, business) {
   const markers = new Map();
   for (const { event } of business) {
-    if (!inLocalRange(event.actual_access_projected_xy_m, spatial.surface.bounds)) continue;
+    const position = event.actual_access_projected_xy_m;
+    if (!position || !inLocalRange(position, spatial.surface.bounds)) continue;
     const node = new T.Group();
     const base = new T.Mesh(
       new T.BoxGeometry(12, 3, 10),
@@ -16,7 +17,8 @@ export function buildPumpMarkers(parent, spatial, business) {
     );
     status.position.y = 4;
     base.renderOrder = status.renderOrder = 12;
-    node.position.fromArray(spatial.surfaceToRender([...event.actual_access_projected_xy_m, 2]));
+    const [x, y, elevation] = spatial.surface.atSurface?.(position) ?? [...position, 0];
+    node.position.fromArray(spatial.surfaceToRender([x, y, elevation + 2]));
     node.add(base, status);
     node.visible = false;
     parent.add(node);

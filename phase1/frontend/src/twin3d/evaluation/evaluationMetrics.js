@@ -77,7 +77,7 @@ export function maximumSample(rows, key) {
 
 export function sourceObjectives(dataset) {
   return (
-    dataset.record?.objective_keys.map((key, i) => ({
+    dataset.record?.objective_keys?.map((key, i) => ({
       key,
       label: dataset.record.objective_names[i],
       unit: dataset.record.objective_units[i],

@@ -1,10 +1,10 @@
-import { loadApiReplay } from '../apiReplay';
+import { requestJSON } from '../sceneClient';
+import { modeOfRun } from '../runSelection';
 import { prepareMapReplay } from '../mapReplay';
-import { validateHydroReplay } from '../hydro3d/hydroRun';
+import { loadReleaseTwin } from '../twin3d/adapters/releaseAdapter';
+import { releaseReplay } from '../twin3d/adapters/releaseReplay';
+import { makeReleaseComparison } from '../twin3d/evaluation/releaseComparison';
 import { hydroLinkHref, makeHydroLink } from '../hydro3d/viewLink';
-import { buildHydroGeometry } from '../hydro3d/geometry';
-import { loadVisualization } from '../hydro3d/visualizationContract';
-import modelConfig from '../../../../borden3d_config.json';
 
 const available = (href, label) => ({ state: 'AVAILABLE', href, label });
 const blocked = (reason) => ({ state: 'BLOCKED', reason });
@@ -14,11 +14,10 @@ const failureKeys = ['MAP_REPLAY', 'HYDRO3D', 'TWIN3D', 'DYNAMIC_TWIN3D', 'EVALU
 export async function assessRun(status, scene, { signal } = {}) {
   const started = performance.now();
   try {
-    const verified = await loadApiReplay(status.run_id, { expectedScene: scene, signal });
-    const replay = validateHydroReplay(verified);
-    const model = prepareMapReplay(verified);
+    const replay = await loadReleaseTwin(status.run_id, { scene, signal });
+    const model = prepareMapReplay(replay);
     const link = makeHydroLink(replay);
-    const mode = verified.sceneBinding.mode;
+    const mode = replay.status.payload.mode ?? modeOfRun(replay.status);
     const capabilities = {
       MAP_REPLAY: available(hydroLinkHref(link, 'map'), '打开区域地图'),
       HYDRO3D: available(hydroLinkHref(link), '打开地下科学'),
@@ -32,19 +31,48 @@ export async function assessRun(status, scene, { signal } = {}) {
       ),
     };
     try {
-      const geometry = buildHydroGeometry(modelConfig, replay.profile, replay.concentration);
-      await loadVisualization(replay, geometry, { signal });
+      if (!replay.publication) throw Error('当前运行未发布独立可视化身份');
       capabilities.TWIN3D = available(hydroLinkHref(link, 'twin3d'), '打开综合三维');
       if (mode !== 'no_pump') {
-        capabilities.DYNAMIC_TWIN3D =
-          replay.samples.length && replay.tasks.length && model._groups.length
-            ? available(hydroLinkHref(link, 'twin3d') + '&release_dynamic=1', '播放新 Run 动态三维')
-            : blocked('缺少已核验的 SUMO 样本和资源事件');
+        releaseReplay(replay, model);
+        capabilities.DYNAMIC_TWIN3D = available(
+          hydroLinkHref(link, 'twin3d') + '&release_dynamic=1',
+          '播放新 Run 动态三维',
+        );
       }
     } catch (cause) {
       if (signal?.aborted) throw cause;
-      capabilities.TWIN3D = blocked(cause.message);
+      if (!replay.publication) capabilities.TWIN3D = blocked(cause.message);
       if (mode !== 'no_pump') capabilities.DYNAMIC_TWIN3D = blocked(cause.message);
+    }
+    if (mode !== 'no_pump' && capabilities.DYNAMIC_TWIN3D.state === 'AVAILABLE') {
+      try {
+        const query = new URLSearchParams({
+          scenario_id: replay.identity.scenario_id,
+          scenario_version: replay.identity.scenario_version,
+        });
+        const { runs } = await requestJSON('/api/v1/runs?' + query, { signal });
+        const latest = runs.find(
+          (row) =>
+            row.status === 'succeeded' &&
+            row.seed === replay.status.seed &&
+            modeOfRun(row) === 'no_pump',
+        );
+        if (latest) {
+          const baseline = await loadReleaseTwin(latest.run_id, { scene, signal });
+          makeReleaseComparison(baseline, replay);
+          const params = new URLSearchParams({
+            view: 'evaluation',
+            source: 'phase1-v1',
+            target_run: status.run_id,
+            baseline_run: latest.run_id,
+          });
+          capabilities.EVALUATION = available('/?' + params, '与真实无处置基线比较');
+        }
+      } catch (cause) {
+        if (signal?.aborted) throw cause;
+        capabilities.EVALUATION = blocked(cause.message);
+      }
     }
     return {
       capabilities,
