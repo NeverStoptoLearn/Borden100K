@@ -212,6 +212,9 @@ class Worker:
                 else: raw=dump(value).encode('utf-8')
                 path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(raw)
                 artifacts.append(dict(artifact_id=artifact_id,path=path.relative_to(self.store.home/'runs'/ident).as_posix(),sha256=sha(path),role='config',media_type='application/json',units='see units'))
+            from phase1.visualization.geometry_export import publish_visualization
+
+            artifacts.extend(publish_visualization(self.store.home / 'runs' / ident, hydro, bound, artifacts))
         return artifacts
 
     def once(self):

@@ -1,6 +1,6 @@
 import { canonicalJSON as canonical } from './canonical';
 import { prepareDynamic, dynamicFrame, backgroundCapability } from './dynamicReplay';
-import { groupTrajectories } from './spatial';
+import { groupTrajectories, hydroDisplayXY } from './spatial';
 import { sameRun, trajectory } from './contract';
 import { CONCENTRATION_NEGATIVE_TOLERANCE_MG_L } from './artifacts';
 import { scheduledTasks } from './roadView';
@@ -288,8 +288,10 @@ export function mapFrame(model, scenario_time_s, { threshold_mg_L = 1 } = {}) {
   finite(scenario_time_s);
   finite(threshold_mg_L);
   if (threshold_mg_L < 0) throw Error('Negative visual threshold');
-  const { identity } = model,
-    day = model._data.scenario.payload.time_axis.reference_model_day + scenario_time_s / 86400;
+  const { identity } = model;
+  const referenceDay = model._data.scenario.payload.time_axis.reference_model_day;
+  const day = referenceDay + scenario_time_s / 86400;
+  const sampleSeconds = (sampleDay) => (sampleDay - referenceDay) * 86400;
   const vehicles = [],
     actual = [];
   for (const g of model._groups) {
@@ -384,14 +386,13 @@ export function mapFrame(model, scenario_time_s, { threshold_mg_L = 1 } = {}) {
   const c = model._data.concentration;
   let concentration = null;
   if (c) {
-    const i = upper(c.times_day, day, (v) => v) - 1;
+    const i = upper(c.times_day, scenario_time_s, sampleSeconds) - 1;
     if (i >= 0) {
       const p = model._placement;
       concentration = {
         frame_index: i,
         sampled_model_day: c.times_day[i],
-        sampled_scenario_time_s:
-          (c.times_day[i] - model._data.scenario.payload.time_axis.reference_model_day) * 86400,
+        sampled_scenario_time_s: sampleSeconds(c.times_day[i]),
         frame_kind: model._fixture ? 'fixture' : 'actual_npz',
         placement: p ? 'synthetic_view_only' : 'local_only',
         threshold_mg_L,
@@ -402,16 +403,7 @@ export function mapFrame(model, scenario_time_s, { threshold_mg_L = 1 } = {}) {
           return {
             cell_id: id,
             local_xyz_m: xyz,
-            position_m: p
-              ? [
-                  Math.cos(p.rotation_rad) * xyz[0] -
-                    Math.sin(p.rotation_rad) * xyz[1] +
-                    p.translation_m[0],
-                  Math.sin(p.rotation_rad) * xyz[0] +
-                    Math.cos(p.rotation_rad) * xyz[1] +
-                    p.translation_m[1],
-                ]
-              : null,
+            position_m: p ? hydroDisplayXY(xyz, p) : null,
             concentration_mg_L: value,
             exceeds_threshold: value >= threshold_mg_L,
           };
