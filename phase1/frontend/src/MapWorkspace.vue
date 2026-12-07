@@ -1,7 +1,7 @@
 <script setup>
 import {defaultReplayRun,modeLabel} from './runSelection';
 import {subscribeMapStatus} from './mapStatusStream';
-import {ref,computed,nextTick,onMounted,onUnmounted} from 'vue';
+import {ref,computed,nextTick,onMounted,onUnmounted,watch} from 'vue';
 import DeckMap from './DeckMap.vue';
 import PlanningPanel from './PlanningPanel.vue';
 import {loadApiReplay} from './apiReplay';
@@ -11,6 +11,8 @@ import {prepareMapReplay,mapFrame,assertComparable} from './mapReplay';
 import {createScenarioClock} from './mapClock';
 import {identity,selectedPackage,latestRequests,requestJSON} from './sceneClient';
 import {concentrationColumns,squareCells,dataBounds} from './mapGeometry';
+const props=defineProps({twinActive:Boolean});
+const emit=defineEmits(['open-twin']);
 const scenes=ref([]),sceneID=ref('synthetic_multiterrain_100k'),version=ref(1),detail=ref(null),loaded=ref(null),runs=ref([]),replay=ref(null),model=ref(null),compareModel=ref(null),compareID=ref(''),runID=ref(''),status=ref(null),error=ref(''),sourceError=ref(''),busy=ref(false),drawer=ref(''),picked=ref(null),renderer=ref('INITIALIZING'),viewMode=ref('3d'),following=ref(false),clockRange=ref('traffic'),time=ref(0),speed=ref(30),playing=ref(false),threshold=ref(1),mode=ref('no_pump'),map=ref(),layers=ref({terrain:true,water:true,buildings:true,roads:true,planned:true,actual:true,replanned:true,closures:true,facilities:true,vehicles:true,pollution:true,threshold:true,inputVehicles:true,background:true,congestion:true});
 const planning=ref(null);
 const focusedWellId=ref('');
@@ -19,14 +21,20 @@ const selectedMapWell = computed(() => {
   const selected = picked.value;
   return selected?.kind === 'well' ? mapWellForHydro(replay.value, selected.id) : null;
 });
-function scopedHydroHref(wellId = null) {
-  if (!replay.value?.concentration || !replay.value.sceneBinding) return '/?view=hydro3d';
+function scopedHydroHref(wellId = null, route = 'hydro3d') {
+  if (!replay.value?.concentration || !replay.value.sceneBinding) return '/?view=' + route;
   const day = frame.value?.concentration?.sampled_model_day ?? null;
-  return hydroLinkHref(makeHydroLink(replay.value, {wellId, day}));
+  return hydroLinkHref(makeHydroLink(replay.value, {wellId, day}), route);
 }
 const localHydroHref = computed(() => scopedHydroHref());
 const wellHydroHref = computed(() => selectedMapWell.value ? scopedHydroHref(selectedMapWell.value.id) : null);
 const toolbarHydroHref = computed(() => wellHydroHref.value ?? localHydroHref.value);
+const twinHref = computed(() => scopedHydroHref(selectedMapWell.value?.id ?? null, 'twin3d'));
+function openTwin(event) {
+  if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  emit('open-twin', twinHref.value);
+}
 function openHydro(event) {
   // Only ordinary same-tab navigation can share this tab's session snapshot.
   if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || busy.value || !chosen.value) return;
@@ -68,6 +76,11 @@ function reset(){restoredCamera.value=null;focusedWellId.value='';planning.value
 function makeClock(preserve=time.value){clock?.dispose();const [min,max]=range.value;clock=createScenarioClock({min_s:min,max_s:max,initial_s:Math.max(min,Math.min(max,preserve)),speed:speed.value});const s=clock.snapshot();time.value=s.scenario_time_s;playing.value=false;}
 function seek(value){if(!clock)return;const n=Number(value);if(!Number.isFinite(n))return;const s=clock.seek(Math.max(range.value[0],Math.min(range.value[1],n)));time.value=s.scenario_time_s;playing.value=s.playing;picked.value=null;}
 function play(){if(!clock)return;const s=playing.value?clock.pause():clock.play(performance.now());playing.value=s.playing;}
+watch(()=>props.twinActive,active=>{
+  if(!clock||!playing.value)return;
+  if(active)clock.pause();
+  else clock.play(performance.now());
+});
 function setSpeed(){if(clock)clock.setSpeed(speed.value);}
 async function focus(kind){following.value=false;await nextTick();map.value?.fit(kind);}
 function setRange(){if(model.value)makeClock();}
@@ -269,7 +282,7 @@ async function start(){const config=loaded.value,s=config?.scene,params=config?.
  while(tx.current()){status.value=run;if(['succeeded','failed','cancelled'].includes(run.status))break;await new Promise(r=>setTimeout(r,700));if(!tx.current())return;run=await requestJSON('/api/v1/runs/'+uuid,{signal:tx.signal});identity(run,s);}if(!tx.current())return;await history(s,tx);if(run.status==='succeeded')await readRun(run,tx);else error.value=run.error?.message??run.status;
  }catch(e){if(tx.current())error.value=e.message;}finally{if(tx.current())busy.value=false;}}
 function updateThreshold(value){const v=Number(value);if(Number.isFinite(v)&&v>=0)threshold.value=v;}
-function loop(now){if(clock&&playing.value){const s=clock.tick(now);time.value=s.scenario_time_s;playing.value=s.playing;}raf=requestAnimationFrame(loop);}
+function loop(now){if(!props.twinActive&&clock&&playing.value){const s=clock.tick(now);time.value=s.scenario_time_s;playing.value=s.playing;}raf=requestAnimationFrame(loop);}
 onMounted(async()=>{
   raf=requestAnimationFrame(loop);
   const tx=gate.begin();
@@ -297,7 +310,7 @@ onMounted(async()=>{
 });
 onUnmounted(()=>{gate.cancel();cancelAnimationFrame(raf);clock?.dispose();closeStatusSocket?.();});
 </script>
-<template><div class="map-workspace"><header class="map-toolbar"><a class="map-brand" href="/">B<span>100K</span></a><label class="sr-only" for="map-scene">场景</label><select id="map-scene" aria-label="地图场景" v-model="sceneID" @change="choose(true)"><option v-for="id in ids" :key="id" :value="id">{{label(id)}}</option></select><select aria-label="场景版本" v-model.number="version" @change="choose()"><option v-for="s in versions" :key="s.scenario_version" :value="s.scenario_version">v{{s.scenario_version}}</option></select><select aria-label="地图运行" v-model="runID" @change="selectRun"><option value="">输入预览 / 暂无成功运行</option><option v-for="r in runs.filter(r=>r.status==='succeeded')" :key="r.run_id" :value="r.run_id">{{r.run_id.slice(0,8)}} · {{modeLabel(r)}}</option></select><span class="map-state">{{busy?'加载 / 执行中':status?.status??'输入预览'}} · {{renderer}} · WS {{wsState}}</span><div class="toolbar-spacer"></div><a class="map-hydro-link" :href="toolbarHydroHref" @click="openHydro">三维科学剖切</a><button :class="{active:drawer==='layers'}" @click="drawer=drawer==='layers'?'':'layers'">图层</button><button @click="drawer=drawer==='runs'?'':'runs'">运行</button><button @click="drawer=drawer==='identity'?'':'identity'">来源</button></header>
+<template><div class="map-workspace"><header class="map-toolbar"><a class="map-brand" href="/">B<span>100K</span></a><label class="sr-only" for="map-scene">场景</label><select id="map-scene" aria-label="地图场景" v-model="sceneID" @change="choose(true)"><option v-for="id in ids" :key="id" :value="id">{{label(id)}}</option></select><select aria-label="场景版本" v-model.number="version" @change="choose()"><option v-for="s in versions" :key="s.scenario_version" :value="s.scenario_version">v{{s.scenario_version}}</option></select><select aria-label="地图运行" v-model="runID" @change="selectRun"><option value="">输入预览 / 暂无成功运行</option><option v-for="r in runs.filter(r=>r.status==='succeeded')" :key="r.run_id" :value="r.run_id">{{r.run_id.slice(0,8)}} · {{modeLabel(r)}}</option></select><span class="map-state">{{busy?'加载 / 执行中':status?.status??'输入预览'}} · {{renderer}} · WS {{wsState}}</span><div class="toolbar-spacer"></div><a class="map-hydro-link" :href="toolbarHydroHref" @click="openHydro">三维科学剖切</a><a class="map-hydro-link" :href="twinHref" @click="openTwin">综合三维</a><button :class="{active:drawer==='layers'}" @click="drawer=drawer==='layers'?'':'layers'">图层</button><button @click="drawer=drawer==='runs'?'':'runs'">运行</button><button @click="drawer=drawer==='identity'?'':'identity'">来源</button></header>
  <main class="map-stage"><DeckMap v-if="display" :key="sceneID+'@'+version+'@'+(model?.identity.run_id??'preview')" ref="map" :display="display" :model="model" :frame="frame" :identity="model?.identity??chosen" :layers="layers" :view-mode="viewMode" :follow="following" :comparison-model="compareModel" :comparison-frame="comparison" :focused-well-id="focusedWellId" :restored-camera="restoredCamera" :decision="picked?.kind==='routing-decision'?picked:null" :planning="replay?.planning?.context??planning?.context" @pick="picked=$event;focusedWellId=''" @render-status="renderer=$event.state"/><div v-else class="map-wait">{{error||sourceError||'正在载入场景地图…'}}</div>
  <div class="map-floating-controls"><button @click="focus('activity')">活动区</button><button @click="focus('extent')">100km全域</button><button v-if="display?.terrain" @click="focus('mountain')">山地</button><button @click="focus('pollution')" :disabled="frame?.concentration?.placement!=='synthetic_view_only'">污染域</button><a v-if="replay?.concentration" class="map-hydro-link" :href="localHydroHref" @click="openHydro" aria-label="从水文区域进入三维科学工作台">局部三维</a><button @click="viewMode=viewMode==='3d'?'2d':'3d'">{{viewMode==='3d'?'切2D':'切3D'}}</button><label><input type="checkbox" v-model="following">跟随首车</label></div>
  <div class="map-context"><span>{{source}}</span><span v-if="sceneID==='borden_reference_100k'">© OpenStreetMap contributors · ODbL · 局部上下文，非100km道路验收</span><span v-if="sourceError">新源包不可用 · 已发布历史仍可重放</span><span v-if="error" role="alert">{{error}}</span></div>

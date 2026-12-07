@@ -48,9 +48,9 @@ export function readHydroLink(search) {
 }
 
 export function hydroLinkHref(target, route = 'hydro3d') {
-  if (route !== 'map' && route !== 'hydro3d') throw Error('未知的科学视图');
+  if (!['map', 'hydro3d', 'twin3d'].includes(route)) throw Error('未知的科学视图');
   const params = new URLSearchParams();
-  if (route === 'hydro3d') params.set('view', route);
+  if (route !== 'map') params.set('view', route);
   for (const [key, value] of Object.entries(checkedTarget(target))) {
     if (value !== null) params.set(fields[key], String(value));
   }

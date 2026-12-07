@@ -7,7 +7,13 @@ import modelConfig from '../../../../borden3d_config.json';
 import HydroViewport from './HydroViewport.vue';
 import HydroSection from './HydroSection.vue';
 import { buildXZSection } from './section';
-import { bindHydroLink, makeHydroLink, mapWellForHydro, readHydroLink } from './viewLink';
+import {
+  bindHydroLink,
+  hydroLinkHref,
+  makeHydroLink,
+  mapWellForHydro,
+  readHydroLink,
+} from './viewLink';
 import { mapLocateHref, mapReturnHref } from './mapNavigation';
 import { buildHydroGeometry, readHydroCell } from './geometry';
 import { bindHydroWells } from './selection';
@@ -15,6 +21,7 @@ import { loadVisualization } from './visualizationContract';
 import { createDisplayScale, DEFAULT_LOG_REFERENCE_MG_L } from './displayScale';
 
 const pageQuery = new URLSearchParams(location.search);
+const emit = defineEmits(['open-twin']);
 const archiveAvailable = pageQuery.get('research_archive') === 'v8';
 const embedded = archiveAvailable && pageQuery.get('embedded') === 'split';
 const requestedSeconds = Number(pageQuery.get('scenario_s') ?? 0);
@@ -249,6 +256,20 @@ const locateOnMap = computed(() =>
       )
     : null,
 );
+const twinHref = computed(() =>
+  data.value && !data.value.research
+    ? hydroLinkHref(
+        makeHydroLink(data.value, { wellId: mapWell.value?.id ?? null, day: time.value }),
+        'twin3d',
+      )
+    : null,
+);
+function openTwin(event) {
+  if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey)
+    return;
+  event.preventDefault();
+  emit('open-twin', twinHref.value);
+}
 const busy = ref(false);
 const error = ref('');
 const requests = latestRequests();
@@ -517,6 +538,7 @@ onUnmounted(() => {
         </template>
         <span v-else-if="data?.research">Borden 参考 · v8 · {{ data.research.evaluationId }}</span>
       </div>
+      <a v-if="twinHref" :href="twinHref" @click="openTwin">综合三维</a>
       <a :href="mapReturn">返回地图</a>
     </header>
 
