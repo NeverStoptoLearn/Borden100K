@@ -4,13 +4,26 @@ import { buildHydroGeometry, createHydroTransform, readHydroCell } from '../src/
 const config = {
   geometry: {
     grid_profiles: { fixture: [2, 2, 2] },
-    boundary_xy_m: [[0, 0], [4, 0], [4, 2], [2, 4], [0, 4]],
+    boundary_xy_m: [
+      [0, 0],
+      [4, 0],
+      [4, 2],
+      [2, 4],
+      [0, 4],
+    ],
     surface_m: 12,
     bottom_x_m: [0, 2, 4],
     bottom_z_m: [0, 2, 6],
   },
 };
-const coordinates = [[1, 1, 9.25], [3, 1, 10], [1, 3, 9.25], [1, 1, 3.75], [3, 1, 6], [1, 3, 3.75]];
+const coordinates = [
+  [1, 1, 9.25],
+  [3, 1, 10],
+  [1, 3, 9.25],
+  [1, 1, 3.75],
+  [3, 1, 6],
+  [1, 3, 3.75],
+];
 const reorderedIds = [4, 0, 5, 1, 3, 2];
 const fixture = () => ({
   cell_ids: [...reorderedIds],
@@ -26,8 +39,12 @@ describe('Borden finite-volume visualization geometry', () => {
     expect([...geometry.mask]).toEqual([1, 1, 1, 0]);
     expect(geometry.cells.map((cell) => cell.center)).toEqual(coordinates);
     expect(geometry.cells.map(({ id, i, j, k }) => [id, i, j, k])).toEqual([
-      [0, 0, 0, 0], [1, 1, 0, 0], [2, 0, 1, 0],
-      [3, 0, 0, 1], [4, 1, 0, 1], [5, 0, 1, 1],
+      [0, 0, 0, 0],
+      [1, 1, 0, 0],
+      [2, 0, 1, 0],
+      [3, 0, 0, 1],
+      [4, 1, 0, 1],
+      [5, 0, 1, 1],
     ]);
     expect(geometry.cellsById.get(4).bounds).toEqual([2, 0, 4, 4, 2, 8]);
     expect(geometry.cellsById.get(5).bounds).toEqual([0, 2, 1, 2, 4, 6.5]);
@@ -39,7 +56,10 @@ describe('Borden finite-volume visualization geometry', () => {
     const before = JSON.stringify(concentration);
     const geometry = buildHydroGeometry(config, 'fixture', concentration);
     expect(readHydroCell(geometry, concentration, 4, 1)).toEqual({
-      cell: geometry.cellsById.get(4), frameIndex: 1, modelDay: 2.125, concentration: 24,
+      cell: geometry.cellsById.get(4),
+      frameIndex: 1,
+      modelDay: 2.125,
+      concentration: 24,
     });
     expect(readHydroCell(geometry, concentration, 0, 0).cell.arrayIndex).toBe(1);
     expect(readHydroCell(geometry, concentration, 0, 0).concentration).toBe(10);

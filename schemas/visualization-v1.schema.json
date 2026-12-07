@@ -1,0 +1,273 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Borden visualization v1 publications",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/manifest"
+    },
+    {
+      "$ref": "#/$defs/geometry"
+    }
+  ],
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "manifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "scenario_id",
+        "scenario_version",
+        "manifest_sha256",
+        "run_id",
+        "profile",
+        "model_signature",
+        "model_kernel_sha256",
+        "model_config_sha256",
+        "source_npz_artifact_id",
+        "source_npz_sha256",
+        "coordinate_frame",
+        "concentration_unit",
+        "geometry_artifact_id",
+        "geometry_artifact_sha256",
+        "data_sources",
+        "derivation"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "visualization-v1"
+        },
+        "scenario_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scenario_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "manifest_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "profile": {
+          "enum": [
+            "smoke",
+            "quick",
+            "full"
+          ]
+        },
+        "model_signature": {
+          "$ref": "#/$defs/sha256"
+        },
+        "model_kernel_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "model_config_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "source_npz_artifact_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_npz_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "coordinate_frame": {
+          "const": "hydro_local_m"
+        },
+        "concentration_unit": {
+          "const": "mg/L"
+        },
+        "geometry_artifact_id": {
+          "const": "visualization-geometry"
+        },
+        "geometry_artifact_sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "data_sources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "source_id",
+              "reference",
+              "license",
+              "synthetic"
+            ],
+            "properties": {
+              "source_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "reference": {
+                "type": "string",
+                "minLength": 1
+              },
+              "license": {
+                "type": "string",
+                "minLength": 1
+              },
+              "synthetic": {
+                "type": "boolean"
+              }
+            }
+          },
+          "minItems": 1
+        },
+        "derivation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "geometry",
+            "concentration",
+            "isosurface_support"
+          ],
+          "properties": {
+            "geometry": {
+              "const": "frozen_borden_center_mask_and_terrain_following_cells"
+            },
+            "concentration": {
+              "const": "original_npz_cell_values"
+            },
+            "isosurface_support": {
+              "const": "complete_valid_neighbor_blocks_only_no_extrapolation"
+            }
+          }
+        }
+      }
+    },
+    "geometry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "profile",
+        "shape",
+        "dx_m",
+        "dy_m",
+        "surface_m",
+        "boundary_xy_m",
+        "bottom_x_m",
+        "bottom_z_m",
+        "cells"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": "visualization-v1-geometry"
+        },
+        "profile": {
+          "enum": [
+            "smoke",
+            "quick",
+            "full"
+          ]
+        },
+        "shape": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "dx_m": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "dy_m": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "surface_m": {
+          "type": "number"
+        },
+        "boundary_xy_m": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            },
+            "minItems": 2,
+            "maxItems": 2
+          },
+          "minItems": 3
+        },
+        "bottom_x_m": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2
+        },
+        "bottom_z_m": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 2
+        },
+        "cells": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/cell"
+          },
+          "minItems": 1
+        }
+      }
+    },
+    "cell": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cell_id",
+        "i",
+        "j",
+        "k",
+        "center_xyz_m",
+        "lower_z_m",
+        "upper_z_m"
+      ],
+      "properties": {
+        "cell_id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "i": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "j": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "k": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "center_xyz_m": {
+          "type": "array",
+          "items": {
+            "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "lower_z_m": {
+          "type": "number"
+        },
+        "upper_z_m": {
+          "type": "number"
+        }
+      }
+    }
+  }
+}

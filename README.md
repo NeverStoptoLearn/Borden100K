@@ -80,7 +80,10 @@ python -m borden_tasks run --task resource_scheduling --scenario synthetic_multi
 
 The web application provides scene selection, dispatch planning, simulation
 jobs, a shared time axis and result replay. Start the API, worker and frontend
-as described in [docs/usage.md](docs/usage.md).
+as described in [docs/usage.md](docs/usage.md). From the map, open the 3D hydro
+workbench (`/?view=hydro3d`) to inspect the aquifer, native concentration frames,
+isosurfaces and a movable cut plane for a successful run. See the
+[3D workbench guide](docs/development/hydro3d-mvp.md).
 
 ## Project layout
 

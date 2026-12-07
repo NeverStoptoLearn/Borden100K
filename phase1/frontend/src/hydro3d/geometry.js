@@ -10,7 +10,7 @@ function insidePolygon(x, y, boundary) {
   for (let i = 0; i < boundary.length; i++) {
     const [ax, ay] = boundary[i];
     const [bx, by] = boundary[(i + 1) % boundary.length];
-    if ((ay > y) !== (by > y) && x < ax + ((bx - ax) * (y - ay)) / (by - ay)) {
+    if (ay > y !== by > y && x < ax + ((bx - ax) * (y - ay)) / (by - ay)) {
       inside = !inside;
     }
   }
@@ -35,13 +35,21 @@ export function buildHydroGeometry(config, profile, concentration) {
     bottom_z_m: bottomZ,
   } = config.geometry;
   const dims = profiles?.[profile];
-  if (!Array.isArray(dims) || dims.length !== 3 || dims.some((n) => !Number.isSafeInteger(n) || n < 1)) {
+  if (
+    !Array.isArray(dims) ||
+    dims.length !== 3 ||
+    dims.some((n) => !Number.isSafeInteger(n) || n < 1)
+  ) {
     throw Error('未知的 Borden 网格配置');
   }
   if (
-    !Number.isFinite(top) || !Array.isArray(polygon) || polygon.length < 3 ||
+    !Number.isFinite(top) ||
+    !Array.isArray(polygon) ||
+    polygon.length < 3 ||
     polygon.some((point) => !isPoint(point, 2)) ||
-    !Array.isArray(bottomX) || !Array.isArray(bottomZ) || bottomX.length < 2 ||
+    !Array.isArray(bottomX) ||
+    !Array.isArray(bottomZ) ||
+    bottomX.length < 2 ||
     bottomX.length !== bottomZ.length ||
     bottomX.some((x, i) => !Number.isFinite(x) || (i > 0 && x <= bottomX[i - 1])) ||
     bottomZ.some((z) => !Number.isFinite(z) || z >= top)
@@ -70,8 +78,13 @@ export function buildHydroGeometry(config, profile, concentration) {
     }
   }
   const { cell_ids: ids, cell_xyz_m: xyz } = concentration;
-  if (!Array.isArray(ids) || !Array.isArray(xyz) || !columns.length ||
-      ids.length !== columns.length * nz || ids.length !== xyz.length) {
+  if (
+    !Array.isArray(ids) ||
+    !Array.isArray(xyz) ||
+    !columns.length ||
+    ids.length !== columns.length * nz ||
+    ids.length !== xyz.length
+  ) {
     throw Error('NPZ 单元数量与 Borden 有效网格不一致');
   }
 
@@ -90,7 +103,10 @@ export function buildHydroGeometry(config, profile, concentration) {
       const arrayIndex = idToIndex.get(id);
       const actual = xyz[arrayIndex];
       const expected = [x, y, top - (k + 0.5) * dz];
-      if (!isPoint(actual, 3) || expected.some((v, axis) => Math.abs(actual[axis] - v) > COORDINATE_TOLERANCE_M)) {
+      if (
+        !isPoint(actual, 3) ||
+        expected.some((v, axis) => Math.abs(actual[axis] - v) > COORDINATE_TOLERANCE_M)
+      ) {
         throw Error('NPZ 单元坐标与 Borden 网格不一致（单元 ' + id + '）');
       }
       // Vertical faces correspond to the column-centered thickness in the solver.
@@ -106,7 +122,18 @@ export function buildHydroGeometry(config, profile, concentration) {
       });
     }
   }
-  return { shape, dx, dy, top, boundary, bedKnots, bed, mask, cells, cellsById: new Map(cells.map((cell) => [cell.id, cell])) };
+  return {
+    shape,
+    dx,
+    dy,
+    top,
+    boundary,
+    bedKnots,
+    bed,
+    mask,
+    cells,
+    cellsById: new Map(cells.map((cell) => [cell.id, cell])),
+  };
 }
 
 /** Hydro Local XYZ (east, north, elevation) to right-handed Three.js XYZ (Y up). */
@@ -124,8 +151,17 @@ export function createHydroTransform(origin = [0, 0, 0], verticalScale = 1) {
 export function readHydroCell(geometry, concentration, cellId, frameIndex) {
   const cell = geometry.cellsById.get(cellId);
   if (!cell) throw Error('该单元不属于当前 Borden 有效网格');
-  if (!Number.isInteger(frameIndex) || frameIndex < 0 || frameIndex >= concentration.times_day.length) {
+  if (
+    !Number.isInteger(frameIndex) ||
+    frameIndex < 0 ||
+    frameIndex >= concentration.times_day.length
+  ) {
     throw Error('该帧不属于当前 NPZ 采样');
   }
-  return { cell, frameIndex, modelDay: concentration.times_day[frameIndex], concentration: concentration.C[frameIndex][cell.arrayIndex] };
+  return {
+    cell,
+    frameIndex,
+    modelDay: concentration.times_day[frameIndex],
+    concentration: concentration.C[frameIndex][cell.arrayIndex],
+  };
 }

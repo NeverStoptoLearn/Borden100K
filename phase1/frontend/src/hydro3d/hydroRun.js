@@ -17,15 +17,21 @@ export function validateHydroReplay(replay) {
     !Object.hasOwn(signatures, profile) ||
     model_signature !== signatures[profile] ||
     concentration.model_signature !== model_signature
-  ) throw Error('该运行缺少匹配的物理配置或模型签名');
-  const artifact = hydro.artifacts.find(a => a.artifact_id === concentration_artifact_id);
-  const published = status.artifacts.find(a => a.artifact_id === concentration_artifact_id);
-  if (!artifact || artifact.role !== 'concentration' || artifact.units !== 'mg/L' ||
-      artifact.sha256 !== published?.sha256 || artifact.path !== published.path) {
+  )
+    throw Error('该运行缺少匹配的物理配置或模型签名');
+  const artifact = hydro.artifacts.find((a) => a.artifact_id === concentration_artifact_id);
+  const published = status.artifacts.find((a) => a.artifact_id === concentration_artifact_id);
+  if (
+    !artifact ||
+    artifact.role !== 'concentration' ||
+    artifact.units !== 'mg/L' ||
+    artifact.sha256 !== published?.sha256 ||
+    artifact.path !== published.path
+  ) {
     throw Error('浓度 NPZ 发布身份不匹配');
   }
   const axis = scenario.payload.time_axis;
-  if (!sceneBinding || concentration.times_day.some(day => day > axis.model_end_day)) {
+  if (!sceneBinding || concentration.times_day.some((day) => day > axis.model_end_day)) {
     throw Error('运行场景或物理时间窗不匹配');
   }
   return { ...replay, profile, artifact, axis };

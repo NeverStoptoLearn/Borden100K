@@ -2,6 +2,7 @@
 !package.json
 !eslint.config.cjs
 !vite.config.js
+!playwright.config.js
 !.prettierrc.json
 !src/
 src/*
@@ -16,3 +17,8 @@ src/*
 tests/*
 !tests/canonical.test.js
 !tests/sceneClient.test.js
+!src/hydro3d/
+!src/hydro3d/**
+!tests/hydro3d*.test.js
+!e2e/
+!e2e/hydro3d-*

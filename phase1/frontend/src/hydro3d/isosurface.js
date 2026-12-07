@@ -25,7 +25,7 @@ function appendTriangle(a, b, c, outward, triangles, seen) {
   const u = difference(b.point, a.point);
   const v = difference(c.point, a.point);
   const normal = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-  if (normal.every(component => component === 0)) return;
+  if (normal.every((component) => component === 0)) return;
   const key = [a.key, b.key, c.key].sort().join('/');
   if (seen.has(key)) return;
   seen.add(key);
@@ -44,7 +44,7 @@ function polygonize(nodes, threshold, triangles, seen) {
   const outward = difference(below[0].center, above[0].center);
   if (above.length === 1 || below.length === 1) {
     const [single, others] = above.length === 1 ? [above[0], below] : [below[0], above];
-    const [a, b, c] = others.map(node => intersection(single, node, threshold));
+    const [a, b, c] = others.map((node) => intersection(single, node, threshold));
     appendTriangle(a, b, c, outward, triangles, seen);
     return;
   }
@@ -63,7 +63,8 @@ function polygonize(nodes, threshold, triangles, seen) {
  * and no contour is closed by extrapolating to the exterior of the model.
  */
 export function buildIsosurface(geometry, values, threshold) {
-  if (!Number.isFinite(threshold) || threshold < 0) throw RangeError('浓度等值面阈值必须是非负有限数');
+  if (!Number.isFinite(threshold) || threshold < 0)
+    throw RangeError('浓度等值面阈值必须是非负有限数');
   const [nx, ny, nz] = geometry.shape;
   const plane = nx * ny;
   const grid = new Array(plane * nz);
@@ -81,12 +82,20 @@ export function buildIsosurface(geometry, values, threshold) {
     for (let j = 0; j < ny - 1; j++) {
       for (let i = 0; i < nx - 1; i++) {
         const origin = (k * ny + j) * nx + i;
-        const cube = offsets.map(offset => grid[origin + offset]);
-        if (cube.some(cell => !cell) ||
-            !cube.some(cell => cell.value > threshold) ||
-            !cube.some(cell => cell.value <= threshold)) continue;
+        const cube = offsets.map((offset) => grid[origin + offset]);
+        if (
+          cube.some((cell) => !cell) ||
+          !cube.some((cell) => cell.value > threshold) ||
+          !cube.some((cell) => cell.value <= threshold)
+        )
+          continue;
         for (const tetrahedron of TETRAHEDRA) {
-          polygonize(tetrahedron.map(index => cube[index]), threshold, triangles, seen);
+          polygonize(
+            tetrahedron.map((index) => cube[index]),
+            threshold,
+            triangles,
+            seen,
+          );
         }
       }
     }
