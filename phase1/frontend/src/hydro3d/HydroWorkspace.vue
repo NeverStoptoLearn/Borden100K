@@ -2,6 +2,9 @@
 import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue';
 import { identity, latestRequests, requestJSON } from '../sceneClient';
 import { loadHydroRun } from './hydroRun';
+import modelConfig from '../../../../borden3d_config.json';
+import HydroViewport from './HydroViewport.vue';
+import { buildHydroGeometry, readHydroCell } from './geometry';
 
 const scenes = ref([]);
 const sceneId = ref('');
@@ -10,6 +13,11 @@ const runs = ref([]);
 const runId = ref('');
 const data = shallowRef(null);
 const frameIndex = ref(0);
+const selected = ref(null);
+const boundaryVisible = ref(true), gridVisible = ref(false), colorVisible = ref(true);
+const samples = computed(() => data.value?.concentration.C[frameIndex.value]);
+const inspection = computed(() => data.value && selected.value !== null
+  ? readHydroCell(data.value.geometry, data.value.concentration, selected.value, frameIndex.value) : null);
 const busy = ref(false);
 const error = ref('');
 const requests = latestRequests();
@@ -60,7 +68,10 @@ async function chooseRun() {
   try {
     const validated = await loadHydroRun(id, { signal: tx.signal, expectedScene: expected });
     if (tx.current()) {
-      data.value = validated;
+      const geometry = buildHydroGeometry(modelConfig, validated.profile, validated.concentration);
+      const max = validated.concentration.C.reduce((peak, row) => row.reduce((value, c) => Math.max(value,c),peak),0);
+      data.value = { ...validated, geometry, colorMax: max || 1 };
+      selected.value = null;
       frameIndex.value = 0;
     }
   } catch (cause) {
@@ -113,12 +124,38 @@ onUnmounted(() => requests.cancel());
       <p v-if="error" class="hydro-state" role="alert">{{ error }}</p>
       <p v-else-if="busy" class="hydro-state" role="status">正在读取场景或核验浓度产物…</p>
       <p v-else-if="!data" class="hydro-state">{{ runs.length ? '选择一项成功运行读取原生数值。' : '该场景版本暂无成功运行。可返回地图创建任务。' }}</p>
-      <article v-else class="hydro-source">
-        <h2>{{ label(sceneId) }} · v{{ version }}</h2>
-        <p>{{ data.concentration.cell_ids.length }} 个有效单元 · {{ data.concentration.times_day.length }} 个原生帧 · mg/L</p>
-        <p>{{ data.artifact.path }}</p>
-        <code>SHA256 {{ data.artifact.sha256 }}</code>
-      </article>
+      <div v-else class="hydro-layout">
+        <div class="hydro-model">
+          <HydroViewport :key="data.status.run_id" :geometry="data.geometry" :values="samples" :color-max="data.colorMax"
+            :boundary-visible="boundaryVisible" :grid-visible="gridVisible" :color-visible="colorVisible" :selected="selected"
+            @cell="selected=$event" @failure="error=$event"/>
+          <div class="hydro-color-key" aria-label="Viridis 浓度色标">
+            <span>0</span><i></i><span>{{data.colorMax.toPrecision(4)}} mg/L</span>
+          </div>
+        </div>
+        <aside class="hydro-inspector" aria-label="科学剖切控制">
+          <h2>图层</h2>
+          <label><input type="checkbox" v-model="boundaryVisible">含水层边界</label>
+          <label><input type="checkbox" v-model="gridVisible">计算网格</label>
+          <label><input type="checkbox" v-model="colorVisible">浓度着色</label>
+          <h2>单元查询</h2>
+          <select aria-label="计算单元" :value="selected??''" @change="selected=$event.target.value===''?null:Number($event.target.value)">
+            <option value="">选择单元</option>
+            <option v-for="cell in data.geometry.cells" :key="cell.id" :value="cell.id">{{cell.id}}</option>
+          </select>
+          <dl v-if="inspection" aria-label="单元属性" :data-cell-id="selected" :data-c="inspection.concentration"
+            :data-x="inspection.cell.center[0]" :data-y="inspection.cell.center[1]" :data-z="inspection.cell.center[2]" :data-frame="frameIndex">
+            <dt>cell_id</dt><dd>{{selected}}</dd>
+            <dt>原始 XYZ (m)</dt><dd>{{inspection.cell.center.join(' / ')}}</dd>
+            <dt>原生采样</dt><dd>#{{frameIndex}} · {{inspection.modelDay}} d</dd>
+            <dt>浓度</dt><dd>{{inspection.concentration}} mg/L</dd>
+          </dl>
+          <h2>来源</h2>
+          <p>{{ label(sceneId) }} · v{{ version }} · {{ data.profile }}</p>
+          <p>{{ data.geometry.cells.length }} 个有效单元 · {{ data.concentration.times_day.length }} 个原生帧</p>
+          <details><summary>产物与摘要</summary><p>{{ data.artifact.path }}</p><code>SHA256 {{ data.artifact.sha256 }}</code></details>
+        </aside>
+      </div>
     </section>
     <footer v-if="data" class="hydro-frames" aria-label="原生模型时间">
       <button type="button" :disabled="frameIndex === 0" @click="goFrame(frameIndex - 1)">上一帧</button>
@@ -139,7 +176,17 @@ onUnmounted(() => requests.cancel());
 .hydro-toolbar select{max-width:240px}
 .hydro-toolbar a{margin-left:auto;color:#81d1d4}
 .hydro-body{position:relative;flex:1;min-height:0;overflow:auto}
-.hydro-state,.hydro-source{margin:20px;line-height:1.6;overflow-wrap:anywhere}
+.hydro-state{margin:20px;line-height:1.6;overflow-wrap:anywhere}
+.hydro-layout{display:grid;grid-template-columns:minmax(0,1fr) minmax(230px,310px);height:100%;min-height:350px}
+.hydro-model{position:relative;min-width:0;min-height:0}
+.hydro-inspector{overflow:auto;padding:14px;background:#182733;border-right:0;border-left:1px solid #344a52;color:#cadae0;font-size:12px;overflow-wrap:anywhere}
+.hydro-inspector h2{margin:12px 0 8px;font-size:14px;color:#e1eaeb}
+.hydro-inspector label{display:flex;align-items:center;gap:7px;padding:4px 0}
+.hydro-inspector dd{margin:0 0 7px;color:#def3f3}
+.hydro-inspector dt{color:#a0bec8}
+.hydro-color-key{position:absolute;left:12px;top:12px;background:#14222be8;padding:8px;border-radius:4px;font-size:11px;display:flex;align-items:center;gap:8px;pointer-events:none}
+.hydro-color-key i{display:block;width:100px;height:7px;background:linear-gradient(90deg,#440154,#3b528b,#21918c,#5ec962,#fde725)}
+@media(max-width:700px){.hydro-layout{grid-template-columns:1fr;height:auto}.hydro-model{height:55vh}.hydro-inspector{border-left:0;border-top:1px solid #344a52}}
 .hydro-frames{border-top:1px solid #344a52}
 .hydro-frames output{color:#a6c5cb;font-size:12px}
 </style>
