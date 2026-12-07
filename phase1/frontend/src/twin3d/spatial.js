@@ -63,7 +63,7 @@ function localTriangles(display, bounds) {
   });
 }
 
-function clipLine(a, b, bounds) {
+export function clipLine(a, b, bounds) {
   let start = 0;
   let end = 1;
   for (let axis = 0; axis < 2; axis++) {

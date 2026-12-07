@@ -6,6 +6,7 @@ import { fitHydroCamera } from '../hydro3d/camera';
 import { cellVisible } from '../hydro3d/displayScale';
 import { buildIsosurface } from '../hydro3d/isosurface';
 import { contourMesh } from '../hydro3d/renderMeshes';
+import { buildDispatch } from './assets/dispatchRender';
 import {
   buildLinks,
   buildSubsurface,
@@ -37,7 +38,10 @@ const props = defineProps({
   contoursVisible: Boolean,
   groundAsset: { type: String, default: null },
   relatedEdge: { type: String, default: null },
-  snapshotVehicles: { type: Array, default: () => [] },
+  replayFrame: { type: Object, default: null },
+  business: { type: Array, default: () => [] },
+  routes: { type: Boolean, default: true },
+  selectedVehicle: { type: String, default: null },
   selected: { type: Number, default: null },
 });
 
@@ -59,9 +63,8 @@ const pointer = new T.Vector2();
 const worldPoint = new T.Vector3();
 const inverse = new T.Matrix4();
 let scene, renderer, camera, controls, resize, surfaceGroup, hydroGroup, surface, hydro, links;
-let vehicleGroup, vehicleShape, vehicleMaterial;
-const vehicleMeshes = new Map();
-const visibleVehicles = ref(0);
+let dispatch;
+const trafficCounts = ref({ visible: 0, trailCount: 0 });
 let width = 0;
 let height = 0;
 let pending = 0;
@@ -77,12 +80,17 @@ function labelRef(element, id, kind) {
   else labels.delete(key);
 }
 
-function projectLabel(markerObject, key, side) {
+function projectLabel(markerObject, key, side, surfacePosition = false) {
   const node = labels.get(key);
   if (!node || !markerObject) return null;
-  const point = markerObject.position.clone().project(camera);
+  const world = surfacePosition
+    ? markerObject.getWorldPosition(new T.Vector3())
+    : markerObject.position.clone();
+  const point = world.project(camera);
   node.hidden =
-    !markerObject.visible || Math.max(Math.abs(point.x), Math.abs(point.y), Math.abs(point.z)) >= 1;
+    !markerObject.visible ||
+    (surfacePosition && !surfaceMode.value) ||
+    Math.max(Math.abs(point.x), Math.abs(point.y), Math.abs(point.z)) >= 1;
   if (node.hidden) return null;
   return { node, side, x: ((point.x + 1) * width) / 2, y: ((1 - point.y) * height) / 2 };
 }
@@ -135,6 +143,10 @@ function drawLabels() {
       projectLabel(link.underground, 'hydro:' + link.well.id, 'left'),
     ])
     .filter(Boolean);
+  for (const [id, { node }] of dispatch?.vehicles ?? []) {
+    const anchor = projectLabel(node, 'vehicle:' + id, 'right', true);
+    if (anchor) anchors.push(anchor);
+  }
   const occupied = anchors.map(({ x, y }) => ({
     left: x - 4,
     right: x + 4,
@@ -298,6 +310,7 @@ function styleEngineering() {
   };
   updateEngineering(surface.objects, state);
   surface.batch?.update(state);
+  dispatch?.style({ ...state, routes: props.routes, selected: props.selectedVehicle });
 }
 
 function arrange() {
@@ -336,26 +349,9 @@ function arrange() {
   redraw();
 }
 
-function placeSnapshotVehicles() {
-  if (!vehicleGroup) return;
-  for (const object of vehicleMeshes.values()) object.visible = false;
-  visibleVehicles.value = 0;
-  const [x0, y0, x1, y1] = props.spatial.surface.bounds;
-  for (const row of props.snapshotVehicles) {
-    const [x, y] = row.position_m;
-    if (x < x0 || x > x1 || y < y0 || y > y1) continue;
-    if (!vehicleMeshes.has(row.vehicle_id)) {
-      const marker = new T.Mesh(vehicleShape, vehicleMaterial);
-      marker.userData.vehicleId = row.vehicle_id;
-      marker.renderOrder = 11;
-      vehicleMeshes.set(row.vehicle_id, marker);
-      vehicleGroup.add(marker);
-    }
-    const marker = vehicleMeshes.get(row.vehicle_id);
-    marker.position.fromArray(props.spatial.surfaceToRender([x, y, 4]));
-    marker.visible = true;
-    visibleVehicles.value++;
-  }
+function updateDispatch() {
+  if (!dispatch) return;
+  trafficCounts.value = dispatch.update(props.replayFrame);
   redraw();
 }
 
@@ -371,7 +367,6 @@ function updateLayers() {
     surface.patch.material.opacity = props.mode === 'surface' ? opacity : Math.min(opacity, 0.82);
     surface.contour.visible =
       props.spatial.surface.renderTerrain !== false && props.contoursVisible;
-    if (vehicleMaterial) vehicleMaterial.opacity = xray ? 0.55 : 1;
     styleEngineering();
   }
   for (const [index, face] of hydro.shell.entries()) {
@@ -397,6 +392,10 @@ function boundsFor(target) {
   const domain = () => hydro.bounds.clone().applyMatrix4(hydroGroup.matrixWorld);
   if (target === 'surface' && surfaceMode.value) return terrain();
   if (target === 'domain' && hydroMode.value) return domain();
+  if (target === 'vehicle') {
+    const marker = dispatch?.vehicles.get(props.selectedVehicle)?.node;
+    if (surfaceMode.value && marker?.visible) return bounds.setFromObject(marker);
+  }
   if (hydroMode.value && target === 'region') {
     const mesh = hydro.contour.geometry.boundingBox;
     const box = props.isoVisible && mesh && !mesh.isEmpty() ? mesh : region;
@@ -514,8 +513,10 @@ function pick(event) {
   }
   if (surfaceMode.value) {
     const vehicle = raycaster.intersectObjects(
-      [...vehicleMeshes.values()].filter((mesh) => mesh.visible),
-      false,
+      [...(dispatch?.vehicles.values() ?? [])]
+        .map(({ node }) => node)
+        .filter((node) => node.visible),
+      true,
     )[0];
     if (vehicle) {
       emit('select-vehicle', vehicle.object.userData.vehicleId);
@@ -579,14 +580,8 @@ onMounted(() => {
     const linksGroup = group(scene, 'CouplingGroup');
     surface = buildSurface(surfaceGroup, props.spatial);
     if (props.spatial.surface?.renderTerrain === false) {
-      vehicleGroup = group(surfaceGroup, 'AcceptedSnapshotVehicles');
-      vehicleShape = new T.BoxGeometry(12, 8, 8);
-      vehicleMaterial = new T.MeshStandardMaterial({
-        color: '#e4b466',
-        transparent: true,
-        depthWrite: false,
-      });
-      placeSnapshotVehicles();
+      dispatch = buildDispatch(surfaceGroup, props.spatial, props.business);
+      updateDispatch();
     }
     hydro = buildSubsurface(hydroGroup, props.geometry);
     links = buildLinks(linksGroup, props.spatial.wells);
@@ -616,8 +611,11 @@ watch(
   () => [props.values, props.display, props.threshold, props.filterThreshold, props.isoVisible],
   updateValues,
 );
-watch(() => [props.selected, props.groundAsset, props.relatedEdge], updateSelection);
-watch(() => props.snapshotVehicles, placeSnapshotVehicles);
+watch(
+  () => [props.selected, props.groundAsset, props.relatedEdge, props.routes, props.selectedVehicle],
+  updateSelection,
+);
+watch(() => props.replayFrame, updateDispatch);
 watch(
   () => [
     props.surfaceOpacity,
@@ -654,10 +652,6 @@ onUnmounted(() => {
   renderer?.domElement.removeEventListener('pointerdown', beginPick);
   renderer?.domElement.removeEventListener('pointerup', pick);
   disposeScene(scene);
-  if (vehicleGroup && !vehicleMeshes.size) {
-    vehicleShape.dispose();
-    vehicleMaterial.dispose();
-  }
   renderer?.dispose();
   renderer?.forceContextLoss();
   renderer?.domElement.remove();
@@ -679,7 +673,10 @@ onUnmounted(() => {
           ).length
         : 0
     "
-    :data-static-vehicles="surfaceMode ? visibleVehicles : 0"
+    :data-static-vehicles="surfaceMode ? trafficCounts.visible : 0"
+    :data-vehicle-meshes="dispatch?.meshCount ?? 0"
+    :data-planned-segments="surfaceMode && routes ? (dispatch?.plannedSegments ?? 0) : 0"
+    :data-actual-trail-points="surfaceMode && routes ? trafficCounts.trailCount : 0"
     :data-subsurface-visible="hydroMode"
     :data-vertical-scale="verticalScale"
   >
@@ -724,6 +721,19 @@ onUnmounted(() => {
         cell {{ well.cellId }}
       </button>
     </template>
+    <button
+      v-for="row in replayFrame?.vehicles ?? []"
+      :key="row.vehicle_id"
+      :ref="(node) => labelRef(node, row.vehicle_id, 'vehicle')"
+      class="twin-marker twin-vehicle"
+      type="button"
+      hidden
+      :aria-label="'车辆 ' + row.vehicle_id"
+      :aria-pressed="selectedVehicle === row.vehicle_id"
+      @click="emit('select-vehicle', row.vehicle_id)"
+    >
+      {{ row.vehicle_id }}
+    </button>
   </div>
 </template>
 

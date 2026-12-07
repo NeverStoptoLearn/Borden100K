@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef } from 'vue';
 import TwinViewport from './TwinViewport.vue';
 import { loadReleaseTwin } from './adapters/releaseAdapter';
 import { loadResearchSnapshot, loadResearchTwin } from './adapters/researchV8';
@@ -12,7 +12,7 @@ import { dataBounds } from '../mapGeometry';
 import { roadStatus } from './assets/registry';
 import ReplayTimeline from './replay/ReplayTimeline.vue';
 import { replayClock } from './replay/researchPlayback';
-import { replayEvents } from './replay/replayEvents';
+import { inLocalRange, replayEvents } from './replay/replayEvents';
 
 const props = defineProps({ search: { type: String, default: '' }, from: String });
 const launchQuery = new URLSearchParams(props.search);
@@ -39,6 +39,8 @@ const frameIndex = computed(() =>
 );
 const selected = ref(null);
 const selectedAsset = ref(null);
+const selectedVehicle = ref(null);
+const routes = ref(true);
 const busy = ref(false);
 const error = ref('');
 const viewport = ref(null);
@@ -177,6 +179,7 @@ function chooseCell(id) {
   if (id === null || run.value?.geometry.cellsById.has(id)) {
     selected.value = id;
     selectedAsset.value = null;
+    selectedVehicle.value = null;
   }
 }
 function chooseAsset(id) {
@@ -184,11 +187,21 @@ function chooseAsset(id) {
   const asset = run.value?.spatial.assets.get(id);
   if (!asset) return;
   selectedAsset.value = id;
+  selectedVehicle.value = null;
   selected.value = asset.cellId ?? null;
 }
 function chooseVehicle(id) {
   const row = run.value?.business?.find((item) => item.vehicle.vehicle_id === id);
-  if (row) chooseCell(row.assignment.cell_id);
+  if (row) {
+    chooseCell(row.assignment.cell_id);
+    selectedVehicle.value = id;
+  }
+}
+
+async function focusVehicle(row) {
+  chooseVehicle(row.vehicle_id);
+  await nextTick();
+  viewport.value?.fit('vehicle');
 }
 function resetCamera() {
   orientation.value = 'iso';
@@ -465,7 +478,10 @@ function back() {
             :contours-visible="contoursVisible"
             :ground-asset="activeAsset?.asset_id ?? null"
             :related-edge="relatedEdge"
-            :snapshot-vehicles="snapshotVehicles"
+            :replay-frame="snapshotFrame"
+            :business="run.business"
+            :routes="routes"
+            :selected-vehicle="selectedVehicle"
             :threshold="threshold"
             :filter-threshold="filterThreshold"
             :selected="selected"
@@ -758,6 +774,38 @@ function back() {
                 }}
               </dd>
             </dl>
+            <label><input v-model="routes" type="checkbox" /> 路径与轨迹</label>
+            <p v-if="routes" class="twin-note">
+              <span class="planned-key">蓝色虚线</span> 方案路线 ·
+              <span class="trail-key">金色点</span> 本帧实际 SUMO 采样
+            </p>
+            <dl
+              v-for="row in snapshotVehicles"
+              :key="row.vehicle_id"
+              aria-label="实际车辆样本"
+              :data-vehicle-id="row.vehicle_id"
+              :data-position="JSON.stringify(row.position_m)"
+              :data-sample-seconds="row.sample_time_s"
+              :data-local="inLocalRange(row.position_m, run.spatial.surface?.bounds)"
+            >
+              <dt>车辆采样</dt>
+              <dd>{{ row.sample_time_s }} s · {{ snapshotFrame.vehicleSampling }}</dd>
+              <dt>SUMO 原坐标</dt>
+              <dd>{{ row.sumoPosition.map(format).join(', ') }} m</dd>
+              <dt>位置范围</dt>
+              <dd v-if="!inLocalRange(row.position_m, run.spatial.surface?.bounds)">
+                位于局部场景范围外
+              </dd>
+              <dd v-else>
+                <button
+                  type="button"
+                  :disabled="mode === 'subsurface' || !surfaceVisible"
+                  @click="focusVehicle(row)"
+                >
+                  聚焦车辆
+                </button>
+              </dd>
+            </dl>
           </section>
           <section>
             <details class="twin-source">
@@ -906,6 +954,12 @@ function back() {
   gap: 8px 14px;
   padding: 8px 16px;
   background: #132432;
+}
+.planned-key {
+  color: #83bbf4;
+}
+.trail-key {
+  color: #f9d08a;
 }
 .twin-header strong {
   font-size: 15px;
