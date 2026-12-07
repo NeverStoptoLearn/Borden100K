@@ -225,22 +225,28 @@ function exact() {
   width: 100%;
   background-color: #34596a;
 }
-.replay-event {
+.replay-track button.replay-event {
   position: absolute;
   top: 2px;
   width: 8px;
   height: 8px;
+  min-width: 0;
+  min-height: 0;
   padding: 0;
   border: 1px solid #0e2230;
   border-radius: 50%;
   transform: translateX(-50%);
   background: #72d8f3;
 }
-.track-task .replay-event {
+.replay-track.track-task button.replay-event {
   background: #e7b96a;
 }
-.track-pump .replay-event {
+.replay-track.track-pump button.replay-event {
   background: #87e7ad;
+}
+.replay-track button.replay-event:focus-visible {
+  outline: 2px solid #efedbf;
+  z-index: 1;
 }
 .pump-span {
   position: absolute;
