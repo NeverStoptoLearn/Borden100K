@@ -32,6 +32,7 @@ const props = defineProps({
 const emit = defineEmits(['select', 'metrics', 'failure']);
 const host = ref(null);
 const compass = ref(null);
+const labelLeaders = ref(null);
 const triangles = ref(0);
 const surfaceMode = ref(false);
 const hydroMode = ref(false);
@@ -61,16 +62,87 @@ function labelRef(element, id, kind) {
   else labels.delete(key);
 }
 
-function project(markerObject, key) {
+function projectLabel(markerObject, key, side) {
   const node = labels.get(key);
-  if (!node || !markerObject) return;
+  if (!node || !markerObject) return null;
   const point = markerObject.position.clone().project(camera);
   node.hidden =
     !markerObject.visible || Math.max(Math.abs(point.x), Math.abs(point.y), Math.abs(point.z)) >= 1;
-  if (!node.hidden) {
-    node.style.left = ((point.x + 1) * width) / 2 + 'px';
-    node.style.top = ((1 - point.y) * height) / 2 + 'px';
+  if (node.hidden) return null;
+  return { node, side, x: ((point.x + 1) * width) / 2, y: ((1 - point.y) * height) / 2 };
+}
+
+function labelPosition({ x, y, side }, w, h, occupied) {
+  const margin = 4;
+  const gap = 4;
+  const leftEdge = Math.max(margin, width - w - margin);
+  const topEdge = Math.max(margin, height - h - margin);
+  const limitX = (value) => T.MathUtils.clamp(value, margin, leftEdge);
+  const limitY = (value) => T.MathUtils.clamp(value, margin, topEdge);
+  const preferredX = limitX(side === 'right' ? x + 8 : x - 8 - w);
+  const preferredY = limitY(y - h / 2);
+  const columns = new Set([
+    preferredX,
+    limitX(side === 'right' ? x - 8 - w : x + 8),
+    margin,
+    leftEdge,
+  ]);
+  // Candidate placements line up just outside the occupied label or marker extents.
+  for (const box of occupied) {
+    columns.add(limitX(box.left - w - gap));
+    columns.add(limitX(box.right + gap));
   }
+  let best = { left: preferredX, top: preferredY, right: preferredX + w, bottom: preferredY + h };
+  let smallest = Infinity;
+  for (const left of columns) {
+    const right = left + w;
+    const neighbors = occupied.filter((box) => left < box.right + gap && right > box.left - gap);
+    for (const top of [
+      preferredY,
+      ...neighbors.flatMap((box) => [limitY(box.top - h - gap), limitY(box.bottom + gap)]),
+    ]) {
+      const bottom = top + h;
+      if (neighbors.some((box) => top < box.bottom + gap && bottom > box.top - gap)) continue;
+      const displacement = Math.abs(left - preferredX) + Math.abs(top - preferredY);
+      if (displacement < smallest) {
+        best = { left, top, right, bottom };
+        smallest = displacement;
+      }
+    }
+  }
+  return best;
+}
+
+function drawLabels() {
+  const anchors = links
+    .flatMap((link) => [
+      projectLabel(link.surface, 'surface:' + link.well.id, 'right'),
+      projectLabel(link.underground, 'hydro:' + link.well.id, 'left'),
+    ])
+    .filter(Boolean);
+  const occupied = anchors.map(({ x, y }) => ({
+    left: x - 4,
+    right: x + 4,
+    top: y - 4,
+    bottom: y + 4,
+  }));
+  const paths = [];
+  // Batch layout reads before updating any of the screen positions.
+  const labelsWithSize = anchors.map((anchor) => ({
+    ...anchor,
+    w: anchor.node.offsetWidth,
+    h: anchor.node.offsetHeight,
+  }));
+  for (const { node, x, y, side, w, h } of labelsWithSize) {
+    const box = labelPosition({ x, y, side }, w, h, occupied);
+    occupied.push(box);
+    node.style.left = box.left + 'px';
+    node.style.top = box.top + 'px';
+    const nearestX = T.MathUtils.clamp(x, box.left, box.right);
+    const nearestY = T.MathUtils.clamp(y, box.top, box.bottom);
+    paths.push('M' + x + ',' + y + 'L' + nearestX + ',' + nearestY);
+  }
+  labelLeaders.value?.setAttribute('d', paths.join(' '));
 }
 
 function drawCompass() {
@@ -126,10 +198,7 @@ function draw() {
     buffers: String(buffers),
     drawCalls: String(drawCalls),
   });
-  for (const link of links) {
-    project(link.surface, 'surface:' + link.well.id);
-    project(link.underground, 'hydro:' + link.well.id);
-  }
+  drawLabels();
   drawCompass();
   emit('metrics', {
     frameMs,
@@ -493,6 +562,9 @@ onUnmounted(() => {
       <canvas ref="compass" width="84" height="72" aria-label="渲染方向 东、北、上"></canvas>
       <span>{{ spatial.surface ? 'SERVICE LOCAL' : 'HYDRO LOCAL' }} · m</span>
     </div>
+    <svg class="twin-label-leaders" aria-hidden="true">
+      <path ref="labelLeaders" />
+    </svg>
     <template v-for="well in spatial.wells" :key="well.id">
       <button
         v-if="well.surface"
@@ -508,7 +580,7 @@ onUnmounted(() => {
       </button>
       <button
         :ref="(node) => labelRef(node, well.id, 'hydro')"
-        class="twin-marker twin-marker-cell"
+        class="twin-marker"
         type="button"
         hidden
         :aria-label="'地下关联单元 ' + well.id + ' · cell ' + well.cellId"
@@ -551,7 +623,6 @@ onUnmounted(() => {
 .twin-marker {
   position: absolute;
   z-index: 2;
-  transform: translate(7px, -50%);
   padding: 3px 6px;
   border: 1px solid #5c9eab;
   border-radius: 4px;
@@ -560,8 +631,17 @@ onUnmounted(() => {
   font: 11px system-ui;
   white-space: nowrap;
 }
-.twin-marker-cell {
-  transform: translate(calc(-100% - 7px), -50%);
+.twin-label-leaders {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  fill: none;
+  stroke: #9adad9;
+  stroke-opacity: 0.78;
+  stroke-width: 1;
 }
 .twin-marker[aria-pressed='true'] {
   z-index: 3;
