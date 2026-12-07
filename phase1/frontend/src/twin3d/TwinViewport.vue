@@ -1,0 +1,572 @@
+<script setup>
+import { onMounted, onUnmounted, ref, watch } from 'vue';
+import * as T from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { fitHydroCamera } from '../hydro3d/camera';
+import { cellVisible } from '../hydro3d/displayScale';
+import { buildIsosurface } from '../hydro3d/isosurface';
+import { contourMesh } from '../hydro3d/renderMeshes';
+import { buildLinks, buildSubsurface, buildSurface, disposeScene, group } from './renderScene';
+
+const props = defineProps({
+  geometry: { type: Object, required: true },
+  spatial: { type: Object, required: true },
+  values: { type: Array, required: true },
+  display: { type: Object, required: true },
+  mode: { type: String, default: 'combined' },
+  threshold: { type: Number, default: 1 },
+  filterThreshold: { type: Number, default: 1 },
+  surfaceOpacity: { type: Number, default: 0.43 },
+  shellOpacity: { type: Number, default: 0.19 },
+  verticalScale: { type: Number, default: 1 },
+  separation: { type: Number, default: 95 },
+  surfaceVisible: { type: Boolean, default: true },
+  subsurfaceVisible: { type: Boolean, default: true },
+  concentrationVisible: { type: Boolean, default: true },
+  isoVisible: { type: Boolean, default: true },
+  wellsVisible: { type: Boolean, default: true },
+  gridVisible: Boolean,
+  selected: { type: Number, default: null },
+});
+
+const emit = defineEmits(['select', 'metrics', 'failure']);
+const host = ref(null);
+const compass = ref(null);
+const triangles = ref(0);
+const surfaceMode = ref(false);
+const hydroMode = ref(false);
+const labels = new Map();
+const marker = new T.Object3D();
+const fieldColor = new T.Color();
+const rgb = [0, 0, 0];
+const region = new T.Box3();
+const raycaster = new T.Raycaster();
+const localRay = new T.Ray();
+const pointer = new T.Vector2();
+const worldPoint = new T.Vector3();
+const inverse = new T.Matrix4();
+let scene, renderer, camera, controls, resize, surfaceGroup, hydroGroup, surface, hydro, links;
+let width = 0;
+let height = 0;
+let pending = 0;
+let focus = 'scene';
+let view = 'iso';
+let pointerStart;
+let contourValues, contourThreshold;
+let setupMs, isoMs;
+
+function labelRef(element, id, kind) {
+  const key = kind + ':' + id;
+  if (element) labels.set(key, element);
+  else labels.delete(key);
+}
+
+function project(markerObject, key) {
+  const node = labels.get(key);
+  if (!node || !markerObject) return;
+  const point = markerObject.position.clone().project(camera);
+  node.hidden =
+    !markerObject.visible || Math.max(Math.abs(point.x), Math.abs(point.y), Math.abs(point.z)) >= 1;
+  if (!node.hidden) {
+    node.style.left = ((point.x + 1) * width) / 2 + 'px';
+    node.style.top = ((1 - point.y) * height) / 2 + 'px';
+  }
+}
+
+function drawCompass() {
+  const context = compass.value?.getContext('2d');
+  if (!context) return;
+  context.clearRect(0, 0, 84, 72);
+  context.font = 'bold 10px system-ui';
+  context.textAlign = 'center';
+  context.textBaseline = 'middle';
+  const rotation = camera.quaternion.clone().invert();
+  const axes = [
+    [new T.Vector3(1, 0, 0), 'E', '#ffab93'],
+    [new T.Vector3(0, 0, -1), 'N', '#a8eeb9'],
+    [new T.Vector3(0, 1, 0), 'Z', '#a8d0ff'],
+  ].map(([axis, code, color]) => [axis.applyQuaternion(rotation), code, color]);
+  axes.sort(([a], [b]) => a.z - b.z);
+  for (const [axis, code, color] of axes) {
+    const x = 41 + axis.x * 24;
+    const y = 36 - axis.y * 24;
+    context.strokeStyle = color;
+    context.fillStyle = color;
+    context.lineWidth = 1.6;
+    context.beginPath();
+    context.moveTo(41, 36);
+    context.lineTo(x, y);
+    context.stroke();
+    if (Math.hypot(axis.x, axis.y) < 0.12) context.fillText(code, 51, 44);
+    else context.fillText(code, x + axis.x * 9, y - axis.y * 9);
+  }
+}
+
+function draw() {
+  pending = 0;
+  if (!renderer || !width || !height) return;
+  for (const link of links) {
+    for (const point of [link.underground, link.surface].filter(Boolean)) {
+      // Keep the annotation legible across zoom levels. The centre is the source location.
+      const radius =
+        (point.position.distanceTo(camera.position) *
+          Math.tan(T.MathUtils.degToRad(camera.fov / 2)) *
+          10) /
+        height;
+      point.scale.setScalar(radius);
+    }
+  }
+  const started = performance.now();
+  renderer.render(scene, camera);
+  const frameMs = performance.now() - started;
+  const buffers = renderer.info.memory.geometries;
+  const drawCalls = renderer.info.render.calls;
+  Object.assign(host.value.dataset, {
+    frameMs: frameMs.toFixed(3),
+    buffers: String(buffers),
+    drawCalls: String(drawCalls),
+  });
+  for (const link of links) {
+    project(link.surface, 'surface:' + link.well.id);
+    project(link.underground, 'hydro:' + link.well.id);
+  }
+  drawCompass();
+  emit('metrics', {
+    frameMs,
+    buffers,
+    drawCalls,
+    sceneBuildMs: setupMs,
+    isoMs,
+    triangles: triangles.value,
+    regionCells: hydro.field.count,
+  });
+}
+
+function redraw() {
+  if (renderer && !pending) pending = requestAnimationFrame(draw);
+}
+
+function updateValues() {
+  if (!hydro) return;
+  const { field, contour } = hydro;
+  let count = 0;
+  region.makeEmpty();
+  for (const cell of hydro.cells) {
+    const value = props.values[cell.index];
+    if (!cellVisible(value, props.filterThreshold)) continue;
+    marker.position.copy(cell.center);
+    marker.scale.copy(cell.size);
+    marker.updateMatrix();
+    field.setMatrixAt(count, marker.matrix);
+    const [red, green, blue] = props.display.rgb(value, rgb);
+    field.setColorAt(count, fieldColor.setRGB(red, green, blue, T.SRGBColorSpace));
+    region.union(cell.box);
+    count++;
+  }
+  field.count = count;
+  field.instanceMatrix.needsUpdate = true;
+  if (field.instanceColor) field.instanceColor.needsUpdate = true;
+  if (count) field.computeBoundingSphere();
+  if (
+    props.isoVisible &&
+    (contourValues !== props.values || contourThreshold !== props.threshold)
+  ) {
+    const started = performance.now();
+    const vertices = buildIsosurface(props.geometry, props.values, props.threshold);
+    contour.geometry.dispose();
+    contour.geometry = contourMesh(vertices, hydro.transform);
+    triangles.value = contour.geometry.index.count / 3;
+    isoMs = performance.now() - started;
+    contourValues = props.values;
+    contourThreshold = props.threshold;
+  }
+  redraw();
+}
+
+function updateSelection() {
+  if (!hydro) return;
+  const selected = hydro.cells.find((cell) => cell.id === props.selected);
+  hydro.selection.visible = Boolean(selected);
+  if (selected) {
+    hydro.selection.position.copy(selected.center);
+    hydro.selection.scale.copy(selected.size).multiplyScalar(1.012);
+  }
+  for (const { well, surface: surfacePoint, underground, connector } of links) {
+    const chosen = well.cellId === props.selected;
+    underground.material.color.set(chosen ? '#ffe39b' : '#9de9de');
+    surfacePoint?.material.color.set(chosen ? '#ffe39b' : '#8de0d7');
+    connector?.material.color.set(chosen ? '#ffe39b' : '#80d6d4');
+  }
+  redraw();
+}
+
+function arrange() {
+  if (!hydro) return;
+  const { spatial, geometry } = props;
+  const separation = props.mode === 'layered' ? props.separation : 0;
+  const toHydroWorld = (p) => spatial.hydroToRender(p, props.verticalScale, separation);
+  const toSurfaceWorld = (p) => spatial.surfaceToRender(p, separation);
+  const origin = new T.Vector3(...toHydroWorld([0, 0, geometry.top]));
+  const east = new T.Vector3(...toHydroWorld([1, 0, geometry.top])).sub(origin);
+  const up = new T.Vector3(...toHydroWorld([0, 0, geometry.top + 1])).sub(origin);
+  const south = new T.Vector3(...toHydroWorld([0, -1, geometry.top])).sub(origin);
+  hydroGroup.matrix.makeBasis(east, up, south).setPosition(origin);
+  hydroGroup.matrixWorldNeedsUpdate = true;
+  hydroGroup.updateMatrixWorld(true);
+  if (surface) {
+    const point = spatial.surface.boundary[0];
+    const floor = spatial.surfaceToRender(point, 0);
+    const lifted = toSurfaceWorld(point);
+    surfaceGroup.position.fromArray(lifted.map((n, axis) => n - floor[axis]));
+    surfaceGroup.updateMatrixWorld(true);
+  }
+  for (const { well, underground, surface: surfacePoint, connector } of links) {
+    underground.position.fromArray(toHydroWorld(well.local));
+    if (!surfacePoint) continue;
+    surfacePoint.position.fromArray(toSurfaceWorld(well.surface));
+    const positions = connector.geometry.getAttribute('position');
+    positions.setXYZ(0, ...surfacePoint.position);
+    positions.setXYZ(1, ...underground.position);
+    positions.needsUpdate = true;
+    connector.geometry.computeBoundingSphere();
+    const distance = connector.geometry.getAttribute('lineDistance');
+    distance.setX(1, surfacePoint.position.distanceTo(underground.position));
+    distance.needsUpdate = true;
+  }
+  redraw();
+}
+
+function updateLayers() {
+  if (!hydro) return;
+  const xray = props.mode === 'xray';
+  surfaceMode.value = Boolean(surface && props.surfaceVisible && props.mode !== 'subsurface');
+  hydroMode.value = props.subsurfaceVisible && props.mode !== 'surface';
+  surfaceGroup.visible = surfaceMode.value;
+  hydroGroup.visible = hydroMode.value;
+  if (surface) {
+    const opacity = xray ? Math.min(props.surfaceOpacity, 0.18) : props.surfaceOpacity;
+    surface.patch.material.opacity = props.mode === 'surface' ? opacity : Math.min(opacity, 0.82);
+  }
+  for (const [index, face] of hydro.shell.entries()) {
+    const opacity = xray ? Math.min(props.shellOpacity, 0.09) : props.shellOpacity;
+    face.material.opacity = opacity * [0.51, 1, 0.78][index];
+  }
+  hydro.field.visible = props.concentrationVisible;
+  hydro.grid.visible = props.gridVisible;
+  hydro.contour.visible = props.isoVisible;
+  for (const { underground, surface: surfacePoint, connector } of links) {
+    underground.visible = props.wellsVisible && hydroMode.value;
+    if (surfacePoint) {
+      surfacePoint.visible = props.wellsVisible && surfaceMode.value;
+      connector.visible = surfacePoint.visible && underground.visible;
+    }
+  }
+  redraw();
+}
+
+function boundsFor(target) {
+  const bounds = new T.Box3();
+  const terrain = () => surface.bounds.clone().applyMatrix4(surfaceGroup.matrixWorld);
+  const domain = () => hydro.bounds.clone().applyMatrix4(hydroGroup.matrixWorld);
+  if (target === 'surface' && surfaceMode.value) return terrain();
+  if (target === 'domain' && hydroMode.value) return domain();
+  if (hydroMode.value && target === 'region') {
+    const mesh = hydro.contour.geometry.boundingBox;
+    const box = props.isoVisible && mesh && !mesh.isEmpty() ? mesh : region;
+    if (!box.isEmpty()) return box.clone().applyMatrix4(hydroGroup.matrixWorld);
+  }
+  if (target === 'selection') {
+    const cell = hydro.cells.find((item) => item.id === props.selected);
+    if (cell && hydroMode.value)
+      bounds.union(cell.box.clone().applyMatrix4(hydroGroup.matrixWorld));
+    if (surfaceMode.value) {
+      for (const link of links) {
+        if (link.well.cellId === props.selected && link.surface?.visible)
+          bounds.expandByPoint(link.surface.position);
+      }
+    }
+    if (!bounds.isEmpty()) return bounds;
+  }
+  if (surfaceMode.value) bounds.union(terrain());
+  if (hydroMode.value) bounds.union(domain());
+  return bounds.isEmpty() ? domain() : bounds;
+}
+
+function fit(target = focus, orientation = view, preserve = true) {
+  if (!camera || !width || !hydro) return;
+  const pose = fitHydroCamera(boundsFor(target), {
+    fov: camera.fov,
+    aspect: camera.aspect,
+    view: orientation,
+    direction: preserve && controls ? camera.position.clone().sub(controls.target) : undefined,
+    up: preserve && controls ? camera.up : undefined,
+    minimumExtent: 22,
+    padding: 1.1,
+  });
+  if (!controls || !camera.up.equals(pose.up)) {
+    controls?.dispose();
+    camera.up.copy(pose.up);
+    controls = new OrbitControls(camera, renderer.domElement);
+    controls.addEventListener('change', redraw);
+  }
+  camera.position.copy(pose.position);
+  controls.target.copy(pose.target);
+  camera.near = pose.near;
+  camera.far = Math.max(pose.far, boundsFor('scene').getSize(new T.Vector3()).length() * 8);
+  camera.updateProjectionMatrix();
+  controls.update();
+  focus = target;
+  view = orientation;
+  host.value.dataset.focus = target;
+  host.value.dataset.view = orientation;
+  redraw();
+}
+
+function measure() {
+  if (!renderer) return;
+  const size = host.value.getBoundingClientRect();
+  if (!size.width || !size.height || (width === size.width && height === size.height)) return;
+  width = size.width;
+  height = size.height;
+  renderer.setSize(width, height, false);
+  camera.aspect = width / height;
+  fit();
+}
+
+function beginPick(event) {
+  pointerStart = [event.clientX, event.clientY];
+}
+
+function pick(event) {
+  const start = pointerStart;
+  pointerStart = null;
+  if (
+    !start ||
+    event.button !== 0 ||
+    Math.hypot(event.clientX - start[0], event.clientY - start[1]) > 5
+  )
+    return;
+  const rect = renderer.domElement.getBoundingClientRect();
+  pointer.set(
+    ((event.clientX - rect.left) / rect.width) * 2 - 1,
+    1 - ((event.clientY - rect.top) / rect.height) * 2,
+  );
+  raycaster.setFromCamera(pointer, camera);
+  const visibleLinks = links.flatMap(({ well, surface: above, underground }) =>
+    [above, underground].filter((point) => point?.visible).map((point) => [well.cellId, point]),
+  );
+  let closest = Infinity;
+  let hitId = null;
+  for (const [cellId, point] of visibleLinks) {
+    const hit = raycaster.intersectObject(point, false)[0];
+    if (hit && hit.distance < closest) {
+      closest = hit.distance;
+      hitId = cellId;
+    }
+  }
+  if (hitId !== null) {
+    emit('select', hitId);
+    return;
+  }
+  if (!hydroMode.value) return;
+  inverse.copy(hydroGroup.matrixWorld).invert();
+  localRay.copy(raycaster.ray).applyMatrix4(inverse);
+  let fallbackDistance = Infinity;
+  let fallback = null;
+  for (const cell of hydro.cells) {
+    const point = localRay.intersectBox(cell.box, worldPoint);
+    if (!point) continue;
+    const distance = point.distanceToSquared(localRay.origin);
+    if (distance < fallbackDistance) {
+      fallback = cell.id;
+      fallbackDistance = distance;
+    }
+    if (
+      distance < closest &&
+      (props.gridVisible ||
+        (props.concentrationVisible &&
+          cellVisible(props.values[cell.index], props.filterThreshold)))
+    ) {
+      closest = distance;
+      hitId = cell.id;
+    }
+  }
+  if ((hitId ?? fallback) !== null) emit('select', hitId ?? fallback);
+}
+
+onMounted(() => {
+  try {
+    const started = performance.now();
+    scene = new T.Scene();
+    scene.background = new T.Color('#0c1821');
+    const environment = group(scene, 'EnvironmentGroup');
+    const lamp = new T.DirectionalLight('#ffecd3', 2.0);
+    lamp.position.set(-450, 900, 500);
+    environment.add(lamp, new T.HemisphereLight('#d4e9f5', '#38484b', 1.45));
+    surfaceGroup = group(scene, 'SurfaceGroup');
+    hydroGroup = group(scene, 'SubsurfaceGroup');
+    hydroGroup.matrixAutoUpdate = false;
+    const linksGroup = group(scene, 'CouplingGroup');
+    surface = buildSurface(surfaceGroup, props.spatial);
+    hydro = buildSubsurface(hydroGroup, props.geometry);
+    links = buildLinks(linksGroup, props.spatial.wells);
+    camera = new T.PerspectiveCamera(40, 1, 0.1, 100000);
+    renderer = new T.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.domElement.setAttribute('aria-label', '地上地下统一三维画布');
+    renderer.domElement.setAttribute('role', 'img');
+    renderer.domElement.addEventListener('pointerdown', beginPick);
+    renderer.domElement.addEventListener('pointerup', pick);
+    host.value.prepend(renderer.domElement);
+    setupMs = performance.now() - started;
+    host.value.dataset.sceneBuildMs = setupMs.toFixed(3);
+    arrange();
+    updateValues();
+    updateLayers();
+    updateSelection();
+    resize = new ResizeObserver(measure);
+    resize.observe(host.value);
+    measure();
+  } catch (cause) {
+    emit('failure', cause.message);
+  }
+});
+
+watch(
+  () => [props.values, props.display, props.threshold, props.filterThreshold, props.isoVisible],
+  updateValues,
+);
+watch(() => props.selected, updateSelection);
+watch(
+  () => [
+    props.surfaceOpacity,
+    props.shellOpacity,
+    props.surfaceVisible,
+    props.subsurfaceVisible,
+    props.concentrationVisible,
+    props.wellsVisible,
+    props.isoVisible,
+    props.gridVisible,
+  ],
+  updateLayers,
+);
+watch(
+  () => [props.mode, props.verticalScale, props.separation],
+  ([mode], [lastMode]) => {
+    arrange();
+    updateLayers();
+    fit(mode !== lastMode ? 'scene' : focus);
+  },
+);
+
+defineExpose({
+  fit: (target) => fit(target),
+  orient: (orientation) => fit(focus, orientation, false),
+  reset: () => fit('scene', 'iso', false),
+});
+
+onUnmounted(() => {
+  if (pending) cancelAnimationFrame(pending);
+  resize?.disconnect();
+  controls?.dispose();
+  renderer?.domElement.removeEventListener('pointerdown', beginPick);
+  renderer?.domElement.removeEventListener('pointerup', pick);
+  disposeScene(scene);
+  renderer?.dispose();
+  renderer?.forceContextLoss();
+  renderer?.domElement.remove();
+});
+</script>
+
+<template>
+  <div
+    ref="host"
+    class="twin-viewport"
+    :data-mode="mode"
+    :data-grid-cells="geometry.cells.length"
+    :data-iso-triangles="isoVisible && hydroMode ? triangles : 0"
+    :data-surface-visible="surfaceMode"
+    :data-subsurface-visible="hydroMode"
+    :data-vertical-scale="verticalScale"
+  >
+    <div class="twin-orientation">
+      <canvas ref="compass" width="84" height="72" aria-label="渲染方向 东、北、上"></canvas>
+      <span>{{ spatial.surface ? 'SERVICE LOCAL' : 'HYDRO LOCAL' }} · m</span>
+    </div>
+    <template v-for="well in spatial.wells" :key="well.id">
+      <button
+        v-if="well.surface"
+        :ref="(node) => labelRef(node, well.id, 'surface')"
+        class="twin-marker"
+        type="button"
+        hidden
+        :aria-label="'地表井位 ' + well.id"
+        :aria-pressed="selected === well.cellId"
+        @click="emit('select', well.cellId)"
+      >
+        {{ well.id }}
+      </button>
+      <button
+        :ref="(node) => labelRef(node, well.id, 'hydro')"
+        class="twin-marker twin-marker-cell"
+        type="button"
+        hidden
+        :aria-label="'地下关联单元 ' + well.id + ' · cell ' + well.cellId"
+        :aria-pressed="selected === well.cellId"
+        @click="emit('select', well.cellId)"
+      >
+        cell {{ well.cellId }}
+      </button>
+    </template>
+  </div>
+</template>
+
+<style scoped>
+.twin-viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  background: #0c1821;
+}
+.twin-viewport > :deep(canvas) {
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+}
+.twin-orientation {
+  position: absolute;
+  bottom: 12px;
+  left: 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  color: #bdd3df;
+  font-size: 10px;
+  letter-spacing: 0.045em;
+  pointer-events: none;
+}
+.twin-marker {
+  position: absolute;
+  z-index: 2;
+  transform: translate(7px, -50%);
+  padding: 3px 6px;
+  border: 1px solid #5c9eab;
+  border-radius: 4px;
+  background: #132734ee;
+  color: #a9eee6;
+  font: 11px system-ui;
+  white-space: nowrap;
+}
+.twin-marker-cell {
+  transform: translate(calc(-100% - 7px), -50%);
+}
+.twin-marker[aria-pressed='true'] {
+  z-index: 3;
+  color: #ffebb7;
+  border-color: #e8be68;
+  background: #332c21f5;
+}
+</style>
