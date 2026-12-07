@@ -1,0 +1,48 @@
+:root {
+  color-scheme: dark;
+  font: 14px system-ui, sans-serif;
+  color: #d5e6ed;
+  background: #0d1b26;
+}
+body {
+  height: 100dvh;
+  margin: 0;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  padding: 7px 16px;
+  border-bottom: 1px solid #29424f;
+  background: #132633;
+}
+nav { display: flex; gap: 6px; }
+nav button {
+  padding: 5px 10px;
+  color: inherit;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  font: inherit;
+  cursor: pointer;
+}
+nav button[aria-pressed='true'] {
+  color: #a6f0e8;
+  border-color: #3d7479;
+  background: #1d4147;
+}
+nav button:focus-visible { outline: 2px solid #8bded7; }
+#workspace-source { color: #a6c0cb; margin: 0; font-size: 12px; }
+main { position: relative; }
+iframe {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border: none;
+}
+iframe.inactive { visibility: hidden; pointer-events: none; }
+#workspace-error { margin: 22px; }

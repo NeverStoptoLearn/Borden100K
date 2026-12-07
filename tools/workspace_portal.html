@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Borden100K 工作台</title>
+    <link rel="stylesheet" href="/workspace_portal.css" />
+    <script src="/workspace_portal.js" type="module"></script>
+  </head>
+  <body>
+    <header>
+      <nav aria-label="工作台切换">
+        <button type="button" data-workspace="surface" aria-pressed="true">地上应急调度</button>
+        <button type="button" data-workspace="science" aria-pressed="false">地下科学工作台</button>
+      </nav>
+      <p id="workspace-source"></p>
+    </header>
+    <main>
+      <iframe id="surface" title="Borden v8 地上应急调度"></iframe>
+      <iframe id="science" title="V1.1 地下科学工作台" class="inactive" aria-hidden="true" inert></iframe>
+      <p id="workspace-error" role="alert" hidden></p>
+    </main>
+  </body>
+</html>

@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef } from 'vue';
 import { identity, latestRequests, requestJSON } from '../sceneClient';
 import { loadHydroRun } from './hydroRun';
+import { loadResearchHydro } from './researchHydro';
 import modelConfig from '../../../../borden3d_config.json';
 import HydroViewport from './HydroViewport.vue';
 import HydroSection from './HydroSection.vue';
@@ -13,6 +14,9 @@ import { bindHydroWells } from './selection';
 import { loadVisualization } from './visualizationContract';
 import { createDisplayScale, DEFAULT_LOG_REFERENCE_MG_L } from './displayScale';
 
+const pageQuery = new URLSearchParams(location.search);
+const archiveAvailable = pageQuery.get('research_archive') === 'v8';
+const sourceMode = ref(archiveAvailable ? 'research' : 'release');
 const scenes = ref([]);
 const sceneId = ref('');
 const version = ref(0);
@@ -40,7 +44,9 @@ const sectionLimits = computed(
     ) ?? [0, 1],
 );
 const xzSection = computed(() =>
-  sectionOpen.value ? buildXZSection(data.value.geometry, samples.value, sectionY.value) : null,
+  sectionOpen.value && data.value
+    ? buildXZSection(data.value.geometry, samples.value, sectionY.value)
+    : null,
 );
 function setSectionPosition(event) {
   const value = Number(event.target.value);
@@ -202,14 +208,16 @@ const inspection = computed(() =>
     ? readHydroCell(data.value.geometry, data.value.concentration, selected.value, frameIndex.value)
     : null,
 );
-const targetWell = computed(() =>
-  sceneId.value === 'synthetic_multiterrain_100k'
-    ? data.value?.wells.wellsById.get('well-1')
-    : undefined,
-);
+const targetWell = computed(() => {
+  const run = data.value;
+  if (run?.research) return run.wells.wellsById.values().next().value;
+  return sceneId.value === 'synthetic_multiterrain_100k'
+    ? run?.wells.wellsById.get('well-1')
+    : undefined;
+});
 const selectedWells = computed(() => data.value?.wells.wellsByCell.get(selected.value) ?? []);
 const renderedWell = computed(() =>
-  sceneId.value === 'synthetic_multiterrain_100k'
+  data.value?.research || sceneId.value === 'synthetic_multiterrain_100k'
     ? (selectedWells.value[0] ?? targetWell.value)
     : undefined,
 );
@@ -218,7 +226,7 @@ const syncMapRun = ref(false);
 const syncMapFrame = ref(false);
 const mapWell = computed(() => {
   const replay = data.value;
-  if (!replay) return null;
+  if (!replay || replay.research) return null;
   for (const { id } of selectedWells.value) {
     const mapped = mapWellForHydro(replay, id);
     if (mapped) return mapped;
@@ -250,9 +258,24 @@ const scene = computed(() =>
   versions.value.find((item) => item.scenario_version === version.value),
 );
 const time = computed(() => data.value?.concentration.times_day[frameIndex.value]);
+const timelineTicks = computed(() => {
+  const days = data.value?.concentration.times_day ?? [];
+  if (days.length <= 21) return days.map((day, index) => ({ day, index }));
+  const indices = new Set([frameIndex.value]);
+  for (let tick = 0; tick <= 16; tick++) indices.add(Math.round((tick * (days.length - 1)) / 16));
+  return [...indices].sort((a, b) => a - b).map((index) => ({ day: days[index], index }));
+});
 const relativeDay = computed(() =>
   data.value ? time.value - data.value.axis.reference_model_day : null,
 );
+function frameTickLabel(day) {
+  if (!data.value.research) return number(day);
+  const offset = day - data.value.axis.reference_model_day;
+  if (offset < 0 || offset > 2) return (offset > 0 ? '+' : '') + number(offset) + ' d';
+  const minutes = Math.round(offset * 1440);
+  const hours = String(Math.floor(minutes / 60)).padStart(2, '0');
+  return '+' + hours + ':' + String(minutes % 60).padStart(2, '0');
+}
 const label = (id) => (id === 'synthetic_multiterrain_100k' ? '多地形合成场景' : 'Borden 参考场景');
 
 function goFrame(index) {
@@ -306,16 +329,11 @@ async function chooseRun(link = null) {
         (peak, row) => row.reduce((value, c) => Math.max(value, c), peak),
         0,
       );
-      data.value = { ...validated, geometry, wells, publication, colorMax: max || 1 };
-      orientation.value = 'iso';
-      selected.value = navigation?.well?.cellId ?? null;
-      contour.value = null;
-      regionCount.value = 0;
-      resetRange();
-      resetClip();
-      const [y0, y1] = sectionLimits.value;
-      sectionY.value = (y0 + y1) / 2;
-      frameIndex.value = navigation?.frameIndex ?? 0;
+      showRun(
+        { ...validated, geometry, wells, publication, colorMax: max || 1 },
+        navigation?.frameIndex ?? 0,
+        navigation?.well?.cellId ?? null,
+      );
     }
   } catch (cause) {
     if (tx.current()) error.value = cause.message;
@@ -324,7 +342,41 @@ async function chooseRun(link = null) {
   }
 }
 
-onMounted(async () => {
+function showRun(run, index, cell = null) {
+  data.value = run;
+  orientation.value = 'iso';
+  selected.value = cell;
+  contour.value = null;
+  regionCount.value = 0;
+  frameIndex.value = index;
+  resetRange();
+  resetClip();
+  const [y0, y1] = sectionLimits.value;
+  sectionY.value = (y0 + y1) / 2;
+}
+
+async function chooseResearch() {
+  const tx = requests.begin();
+  busy.value = true;
+  data.value = null;
+  error.value = '';
+  try {
+    const raw = pageQuery.get('scenario_s');
+    const seconds = raw && Number.isFinite(Number(raw)) ? Math.max(0, Number(raw)) : 0;
+    const run = await loadResearchHydro({ signal: tx.signal, scenarioSeconds: seconds });
+    if (!tx.current()) return;
+    sceneId.value = run.research.scenarioId;
+    version.value = run.research.scenarioVersion;
+    runId.value = run.status.run_id;
+    showRun(run, run.initialFrameIndex);
+  } catch (cause) {
+    if (tx.current()) error.value = cause.message;
+  } finally {
+    if (tx.current()) busy.value = false;
+  }
+}
+
+async function chooseRelease() {
   const tx = requests.begin();
   busy.value = true;
   try {
@@ -359,7 +411,12 @@ onMounted(async () => {
       busy.value = false;
     }
   }
-});
+}
+function chooseSource() {
+  if (sourceMode.value === 'research') return chooseResearch();
+  return chooseRelease();
+}
+onMounted(chooseSource);
 onUnmounted(() => requests.cancel());
 </script>
 
@@ -368,33 +425,43 @@ onUnmounted(() => requests.cancel());
     <header class="hydro-toolbar">
       <div class="hydro-title"><strong>Borden100K</strong><span>三维科学剖切</span></div>
       <div class="hydro-run-pickers">
-        <label
-          >场景
-          <select v-model="sceneId" aria-label="科学场景" @change="chooseScene(true)">
-            <option v-for="id in sceneIds" :key="id" :value="id">{{ label(id) }}</option>
+        <label v-if="archiveAvailable"
+          >数据来源
+          <select aria-label="地下数据来源" v-model="sourceMode" @change="chooseSource">
+            <option value="research">Borden v8 · 联合运行归档</option>
+            <option value="release">发行版原生运行</option>
           </select>
         </label>
-        <label
-          >版本
-          <select v-model.number="version" aria-label="科学场景版本" @change="chooseScene(false)">
-            <option
-              v-for="item in versions"
-              :key="item.scenario_version"
-              :value="item.scenario_version"
-            >
-              v{{ item.scenario_version }}
-            </option>
-          </select>
-        </label>
-        <label
-          >Run
-          <select v-model="runId" aria-label="成功运行" :title="runId" @change="chooseRun()">
-            <option value="">选择成功运行</option>
-            <option v-for="run in runs" :key="run.run_id" :value="run.run_id">
-              {{ run.run_id }}
-            </option>
-          </select>
-        </label>
+        <template v-if="sourceMode === 'release'">
+          <label
+            >场景
+            <select v-model="sceneId" aria-label="科学场景" @change="chooseScene(true)">
+              <option v-for="id in sceneIds" :key="id" :value="id">{{ label(id) }}</option>
+            </select>
+          </label>
+          <label
+            >版本
+            <select v-model.number="version" aria-label="科学场景版本" @change="chooseScene(false)">
+              <option
+                v-for="item in versions"
+                :key="item.scenario_version"
+                :value="item.scenario_version"
+              >
+                v{{ item.scenario_version }}
+              </option>
+            </select>
+          </label>
+          <label
+            >Run
+            <select v-model="runId" aria-label="成功运行" :title="runId" @change="chooseRun()">
+              <option value="">选择成功运行</option>
+              <option v-for="run in runs" :key="run.run_id" :value="run.run_id">
+                {{ run.run_id }}
+              </option>
+            </select>
+          </label>
+        </template>
+        <span v-else-if="data?.research">Borden 参考 · v8 · {{ data.research.evaluationId }}</span>
       </div>
       <a :href="mapReturn">返回地图</a>
     </header>
@@ -500,11 +567,20 @@ onUnmounted(() => requests.cancel());
             />
             <div class="hydro-context">
               <p>
-                {{ label(sceneId) }} <span>v{{ version }} · {{ data.profile }}</span>
+                {{ data.research ? 'Borden 参考场景' : label(sceneId) }}
+                <span>v{{ version }} · {{ data.profile }}</span>
               </p>
               <p>{{ activePreset.label }} · Model day {{ time }} · 垂向 ×{{ verticalScale }}</p>
-              <p>{{ data.publication ? '已验证发布几何' : '历史运行 · 只读派生几何' }}</p>
-              <p v-if="data.sceneBinding.display.hydro_placement?.view_only">
+              <p>
+                {{
+                  data.research
+                    ? '联合运行 V2 · 原生浓度'
+                    : data.publication
+                      ? '已验证发布几何'
+                      : '历史运行 · 只读派生几何'
+                }}
+              </p>
+              <p v-if="data.sceneBinding?.display.hydro_placement?.view_only">
                 地图位置为 view_only 展示映射
               </p>
             </div>
@@ -791,7 +867,9 @@ onUnmounted(() => requests.cancel());
                 <dt>关联井</dt>
                 <dd>{{ selectedWells.map((well) => well.id).join('、') || '无关联' }}</dd>
                 <dt>Run 来源</dt>
-                <dd :title="runId">{{ runId.slice(0, 8) }} · {{ data.profile }}</dd>
+                <dd :title="data.status.run_id">
+                  {{ data.status.run_id.slice(0, 8) }} · {{ data.profile }}
+                </dd>
               </dl>
               <div v-if="locateOnMap" class="hydro-map-locate">
                 <a :href="locateOnMap">在地图中定位此井</a>
@@ -811,25 +889,33 @@ onUnmounted(() => requests.cancel());
           <section class="inspector-group hydro-source">
             <details>
               <summary>科学数据来源</summary>
-              <p>{{ label(sceneId) }} · v{{ version }} · {{ data.profile }}</p>
+              <p v-if="data.research">
+                Borden 参考场景 · v8 · {{ data.research.evaluationId }} · 联合运行 V2
+              </p>
+              <p v-else>{{ label(sceneId) }} · v{{ version }} · {{ data.profile }}</p>
               <p>
                 {{ data.geometry.cells.length }} 个有效单元 ·
                 {{ data.concentration.times_day.length }} 个原生帧
               </p>
               <p>
-                Run <code>{{ runId }}</code>
+                Run <code>{{ data.status.run_id }}</code>
               </p>
               <p>{{ data.artifact.path }}</p>
               <code>SHA256 {{ data.artifact.sha256 }}</code>
-              <p>
-                模型签名 <code>{{ data.hydro.payload.model_signature }}</code>
+              <p v-if="data.research">
+                计算配置 <code>{{ data.research.configSha256 }}</code>
               </p>
-              <ul>
-                <li v-for="source in data.hydro.data_provenance.sources" :key="source.source_id">
-                  {{ source.source_id }} · {{ source.synthetic ? '合成' : '参考' }} ·
-                  {{ source.reference }}
-                </li>
-              </ul>
+              <template v-else>
+                <p>
+                  模型签名 <code>{{ data.hydro.payload.model_signature }}</code>
+                </p>
+                <ul>
+                  <li v-for="source in data.hydro.data_provenance.sources" :key="source.source_id">
+                    {{ source.source_id }} · {{ source.synthetic ? '合成' : '参考' }} ·
+                    {{ source.reference }}
+                  </li>
+                </ul>
+              </template>
               <p v-if="data.publication">
                 visualization-v1 · <code>{{ data.publication.manifestEntry.sha256 }}</code>
               </p>
@@ -863,7 +949,7 @@ onUnmounted(() => requests.cancel());
       </div>
       <div class="hydro-timeline" role="group" aria-label="原生帧刻度">
         <button
-          v-for="(day, index) in data.concentration.times_day"
+          v-for="{ day, index } in timelineTicks"
           :key="day"
           type="button"
           :aria-label="'原生帧 ' + index + ' · ' + day + ' d'"
@@ -871,7 +957,7 @@ onUnmounted(() => requests.cancel());
           :title="'Model day ' + day"
           @click="goFrame(index)"
         >
-          <span>{{ number(day) }}</span>
+          <span>{{ frameTickLabel(day) }}</span>
         </button>
       </div>
       <output class="hydro-frame-time"

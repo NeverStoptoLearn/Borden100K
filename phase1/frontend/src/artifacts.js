@@ -30,13 +30,17 @@ function npy(bytes) {
 }
 // Match the physical artifact verifier tolerance; keep small roundoff values unchanged.
 export const CONCENTRATION_NEGATIVE_TOLERANCE_MG_L = 1e-7;
-export function concentrationNPZ(bytes, message) {
+export function readNativeConcentrationNPZ(bytes) {
   const files=unzipSync(bytes);
   const t=npy(files['times_day.npy']), c=npy(files['C.npy']), xyz=npy(files['cell_xyz_m.npy']), ids=npy(files['cell_ids.npy']);
   if ([t,c,xyz].some(a=>a.dtype!=='<f8') || t.shape.length!==1 || ids.shape.length!==1 || c.shape.length!==2 || xyz.shape.length!==2 || xyz.shape[1]!==3 || c.shape[0]!==t.data.length || c.shape[1]!==ids.data.length || xyz.shape[0]!==ids.data.length) throw Error('Invalid concentration array dimensions');
   if (ids.data.some(n=>!Number.isSafeInteger(n)||n<0) || new Set(ids.data).size!==ids.data.length || c.data.some(n=>n < -CONCENTRATION_NEGATIVE_TOLERANCE_MG_L) || t.data.some((n,i)=>n<0||(i&&n<=t.data[i-1]))) throw Error('Invalid concentration values');
-  if (JSON.stringify(t.data)!==JSON.stringify(message.payload.times_day)) throw Error('Hydro sample times mismatch');
-  return { times_day:t.data, C:Array.from({length:t.data.length},(_,i)=>c.data.slice(i*ids.data.length,(i+1)*ids.data.length)), cell_xyz_m:Array.from({length:ids.data.length},(_,i)=>xyz.data.slice(i*3,i*3+3)),cell_ids:ids.data,model_signature:message.payload.model_signature };
+  return { times_day:t.data, C:Array.from({length:t.data.length},(_,i)=>c.data.slice(i*ids.data.length,(i+1)*ids.data.length)), cell_xyz_m:Array.from({length:ids.data.length},(_,i)=>xyz.data.slice(i*3,i*3+3)),cell_ids:ids.data };
+}
+export function concentrationNPZ(bytes, message) {
+  const result = readNativeConcentrationNPZ(bytes);
+  if (JSON.stringify(result.times_day)!==JSON.stringify(message.payload.times_day)) throw Error('Hydro sample times mismatch');
+  return {...result, model_signature: message.payload.model_signature};
 }
 export function concentrationFrame(data, day) {
   const i=data.times_day.findLastIndex(t=>t<=day);
