@@ -77,7 +77,9 @@ export function terrainLayer(root, spatial) {
       source.triangles.map((points) => ({ points })),
       1,
       contourInterval,
-    ).flatMap((line) => line.points_m.flatMap((point) => lift(toWorld, point, 0.1))),
+    ).flatMap((line) =>
+      line.points_m.flatMap((point) => lift(toWorld, [...point, line.elevation_m], 0.1)),
+    ),
     '#d6d7b4',
     7,
   );

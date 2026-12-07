@@ -17,6 +17,8 @@ import {
 import { loadVisualization } from '../hydro3d/visualizationContract';
 import { defaultReplayRun, modeLabel } from '../runSelection';
 import { identity, latestRequests, requestJSON } from '../sceneClient';
+import { dataBounds } from '../mapGeometry';
+import { roadStatus } from './assets/registry';
 
 const props = defineProps({ search: { type: String, default: '' }, from: String });
 const requests = latestRequests();
@@ -28,6 +30,7 @@ const runs = ref([]);
 const run = shallowRef(null);
 const frameIndex = ref(0);
 const selected = ref(null);
+const selectedAsset = ref(null);
 const busy = ref(false);
 const error = ref('');
 const viewport = ref(null);
@@ -45,6 +48,7 @@ const concentrationVisible = ref(true);
 const isoVisible = ref(true);
 const wellsVisible = ref(true);
 const gridVisible = ref(false);
+const contoursVisible = ref(false);
 const loadMilliseconds = ref(0);
 const renderMetrics = shallowRef(null);
 const views = [
@@ -86,6 +90,46 @@ const linkedSurface = computed(
   () =>
     run.value?.spatial.wells.filter((well) => well.cellId === selected.value && well.surface) ?? [],
 );
+const assetLabels = {
+  road: '道路',
+  bridge: '桥梁',
+  city: '城市区域',
+  river: '河流',
+  building: '合成建筑',
+  depot: '资源位置',
+  wellhead: '井口',
+  task: '作业点',
+};
+const sourceKinds = { published: '原始配置', derived: '确定性派生', schematic: '示意模型' };
+const assets = computed(() => [...(run.value?.spatial.assets.values() ?? [])]);
+const assetCount = computed(() =>
+  Object.fromEntries(
+    Object.keys(assetLabels).map((type) => [
+      type,
+      assets.value.filter((row) => row.asset_type === type).length,
+    ]),
+  ),
+);
+const activeAsset = computed(
+  () =>
+    run.value?.spatial.assets.get(selectedAsset.value) ??
+    assets.value.find((row) => row.asset_type === 'wellhead' && row.cellId === selected.value),
+);
+const groundStatus = computed(() =>
+  activeAsset.value?.asset_type === 'road'
+    ? roadStatus(
+        activeAsset.value.source_ids,
+        run.value.executedTrafficRequest?.payload,
+        relativeDay.value * 86400,
+        run.value.observedTrafficEnd,
+      )
+    : '',
+);
+const assetBounds = computed(() =>
+  activeAsset.value?.geometry?.triangles
+    ? dataBounds(activeAsset.value.geometry.triangles.flat()).map(format).join(', ')
+    : '',
+);
 const display = computed(() =>
   createDisplayScale({ min: 0, max: run.value?.colorMax ?? 1, mode: 'log' }),
 );
@@ -101,7 +145,17 @@ const hydroHref = computed(() => {
 });
 
 function chooseCell(id) {
-  if (id === null || run.value?.geometry.cellsById.has(id)) selected.value = id;
+  if (id === null || run.value?.geometry.cellsById.has(id)) {
+    selected.value = id;
+    selectedAsset.value = null;
+  }
+}
+function chooseAsset(id) {
+  if (!id) return chooseCell(null);
+  const asset = run.value?.spatial.assets.get(id);
+  if (!asset) return;
+  selectedAsset.value = id;
+  selected.value = asset.cellId ?? null;
 }
 function resetCamera() {
   orientation.value = 'iso';
@@ -130,6 +184,7 @@ async function selectRun(link = null) {
   error.value = '';
   run.value = null;
   selected.value = null;
+  selectedAsset.value = null;
   renderMetrics.value = null;
   if (!id || !scene) return;
   const started = performance.now();
@@ -157,7 +212,19 @@ async function selectRun(link = null) {
     selected.value = navigation?.well?.cellId ?? null;
     mode.value = spatial.surface ? 'combined' : 'subsurface';
     orientation.value = 'iso';
-    run.value = { ...replay, geometry, wells, publication, spatial, colorMax: colorMax || 1 };
+    const observedTrafficEnd = [...(replay.samples ?? []), ...(replay.tasks ?? [])].reduce(
+      (end, row) => Math.max(end, row.event_time_s ?? row.pump_stop_s ?? 0),
+      0,
+    );
+    run.value = {
+      ...replay,
+      geometry,
+      wells,
+      publication,
+      spatial,
+      observedTrafficEnd,
+      colorMax: colorMax || 1,
+    };
     loadMilliseconds.value = performance.now() - started;
   } catch (cause) {
     if (tx.current()) error.value = cause.message;
@@ -300,7 +367,7 @@ function back() {
             type="button"
             :disabled="
               (target.id === 'surface' && !run.spatial.surface) ||
-              (target.id === 'selection' && !cell)
+              (target.id === 'selection' && !cell && !activeAsset)
             "
             @click="viewport?.fit(target.id)"
           >
@@ -329,10 +396,13 @@ function back() {
             :iso-visible="isoVisible"
             :wells-visible="wellsVisible"
             :grid-visible="gridVisible"
+            :contours-visible="contoursVisible"
+            :ground-asset="activeAsset?.asset_id ?? null"
             :threshold="threshold"
             :filter-threshold="filterThreshold"
             :selected="selected"
             @select="chooseCell"
+            @select-asset="chooseAsset"
             @metrics="renderMetrics = $event"
             @failure="error = $event"
           />
@@ -344,6 +414,13 @@ function back() {
                 : 'Hydro Local · 独立地下视图'
             }}</span>
             <span>{{ run.profile }} · {{ run.geometry.cells.length }} 个有效单元</span>
+            <span
+              v-if="run.spatial.surface && mode !== 'subsurface'"
+              :data-asset-counts="JSON.stringify(assetCount)"
+            >
+              {{ assetCount.road }} 个路面段 · {{ assetCount.wellhead }} 个井口 ·
+              {{ assetCount.task }} 个作业点
+            </span>
           </div>
           <div
             v-if="mode !== 'surface' && subsurfaceVisible && (concentrationVisible || isoVisible)"
@@ -364,6 +441,10 @@ function back() {
         <aside class="twin-panel" aria-label="综合三维属性">
           <section>
             <h2>显示图层</h2>
+            <label v-if="run.spatial.surface" class="twin-control">
+              <span>高程等值线</span>
+              <input v-model="contoursVisible" aria-label="高程等值线" type="checkbox" />
+            </label>
             <div class="twin-layers">
               <label
                 ><input v-model="surfaceVisible" type="checkbox" :disabled="!run.spatial.surface" />
@@ -446,6 +527,75 @@ function back() {
           </section>
           <section>
             <h2>对象属性</h2>
+            <label
+              v-if="assets.length && surfaceVisible && mode !== 'subsurface'"
+              class="twin-control"
+            >
+              工程对象
+              <select
+                class="engineering-select"
+                :value="activeAsset?.asset_id ?? ''"
+                aria-label="工程对象"
+                @change="chooseAsset($event.target.value)"
+              >
+                <option value="">选择工程对象</option>
+                <option
+                  v-for="record in assets.filter(
+                    (row) => wellsVisible || row.asset_type !== 'wellhead',
+                  )"
+                  :key="record.asset_id"
+                  :value="record.asset_id"
+                >
+                  {{ assetLabels[record.asset_type] }} · {{ record.label }}
+                </option>
+              </select>
+            </label>
+            <dl
+              v-if="activeAsset"
+              aria-label="工程对象属性"
+              :data-asset-type="activeAsset.asset_type"
+              :data-source-ids="JSON.stringify(activeAsset.source_ids)"
+            >
+              <dt>对象</dt>
+              <dd>{{ activeAsset.label }}</dd>
+              <dt>类别</dt>
+              <dd>
+                {{ assetLabels[activeAsset.asset_type] }} ·
+                {{ sourceKinds[activeAsset.source_kind] }} · view_only
+              </dd>
+              <dt>来源</dt>
+              <dd>{{ activeAsset.source_reference }}</dd>
+              <template v-if="activeAsset.roadClass">
+                <dt>道路类别</dt>
+                <dd>{{ activeAsset.roadClass }}</dd>
+                <dt>通行记录</dt>
+                <dd>{{ groundStatus }}</dd>
+              </template>
+              <template v-if="activeAsset.widthM">
+                <dt>显示宽度</dt>
+                <dd>{{ activeAsset.widthM }} m · {{ activeAsset.widthSource }}</dd>
+              </template>
+              <template v-if="assetBounds">
+                <dt>局部范围</dt>
+                <dd>{{ assetBounds }} m</dd>
+              </template>
+              <template v-if="activeAsset.point">
+                <dt>Service Local</dt>
+                <dd>{{ activeAsset.point.map(format).join(', ') }} m</dd>
+              </template>
+              <template v-if="activeAsset.wellId">
+                <dt>关联井位</dt>
+                <dd>{{ activeAsset.wellId }}</dd>
+              </template>
+              <template v-if="activeAsset.asset_type === 'wellhead'">
+                <dt>外观</dt>
+                <dd>Schematic wellhead / 井口示意模型</dd>
+              </template>
+              <template v-if="activeAsset.heightM">
+                <dt>派生高度</dt>
+                <dd>{{ activeAsset.heightM }} m · seed {{ activeAsset.seed }}</dd>
+              </template>
+            </dl>
             <label class="twin-control"
               >计算单元
               <select
@@ -770,6 +920,11 @@ function back() {
 .twin-panel dd {
   margin: 0;
   overflow-wrap: anywhere;
+}
+.twin-control select.engineering-select {
+  width: 65%;
+  min-width: 0;
+  text-overflow: ellipsis;
 }
 .twin-source summary {
   cursor: pointer;
