@@ -382,6 +382,7 @@ function back() {
               >地表透明度 <output>{{ Math.round(surfaceOpacity * 100) }}%</output>
               <input
                 v-model.number="surfaceOpacity"
+                aria-label="地表透明度"
                 type="range"
                 min="0.05"
                 max="1"
@@ -391,7 +392,14 @@ function back() {
             </label>
             <label class="twin-slider"
               >地下外壳透明度 <output>{{ Math.round(shellOpacity * 100) }}%</output>
-              <input v-model.number="shellOpacity" type="range" min="0.02" max="0.6" step="0.01" />
+              <input
+                v-model.number="shellOpacity"
+                aria-label="地下外壳透明度"
+                type="range"
+                min="0.02"
+                max="0.6"
+                step="0.01"
+              />
             </label>
             <label class="twin-control"
               >显示下限 (mg/L)
@@ -429,6 +437,7 @@ function back() {
                   max="600"
                   step="10"
                   :value="separation"
+                  aria-label="分层间距"
                   @input="setSeparation(Number($event.target.value))"
                 />
               </label>
