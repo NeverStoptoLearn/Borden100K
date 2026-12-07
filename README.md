@@ -94,6 +94,9 @@ For an existing Borden v8 research archive, open
 through the local workspace portal. The [V2.1 replay controls](docs/development/twin3d-v2.1.md)
 use one timeline for archived SUMO dispatch, task events, pumping, and native groundwater
 concentration across the 48-hour evaluation.
+Open **治理评价** from the research workbench to compare the archived no-action baseline
+and verified treatment plans. The [V2.2 evaluation guide](docs/development/twin3d-v2.2.md)
+covers synchronized views, signed concentration differences, resource metrics, and CSV/JSON exports.
 
 ## Project layout
 

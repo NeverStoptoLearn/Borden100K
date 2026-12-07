@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { verifyEvaluationRecord } from '../src/twin3d/evaluation/comparisonAdapter';
+import { researchArchive } from '../src/hydro3d/researchHydro';
 import {
   alignCells,
   alignWater,
@@ -41,6 +43,56 @@ const b = {
 };
 
 describe('governance comparison admissions', () => {
+  it('rejects forged Run, evaluation, layout identity, checksum and published objectives', () => {
+    const fixtureContext = { run_id: 'fixture-run', referenceDay: 2, horizon: 86400 };
+    const model = { engine_id: 'engine', code_sha256: 'source', config_sha256: 'physical' };
+    const research_identity = { objective_model: 'archived-objectives' };
+    const summary = {
+      evaluation_id: 'eval-0000',
+      native_concentration_sha256: researchArchive.nativeSha256,
+      objectives: [1],
+      constraints: { limit: 0.1 },
+      restoration_target_met: false,
+    };
+    const record = {
+      format: 'joint-evaluation-v2',
+      status: 'infeasible',
+      evaluation_id: 'eval-0000',
+      optimization_run_id: fixtureContext.run_id,
+      fixture: false,
+      objectives_kind: 'actual_engine_outputs',
+      decision_sha256: 'a'.repeat(64),
+      research_identity,
+      model_build: model,
+      objective_model: 'archived-objectives',
+      optimizer_F: [1],
+      constraints: summary.constraints,
+      metrics: { evaluation_window_model_day: [2, 3] },
+      objective_keys: ['key'],
+      objective_names: ['Objective'],
+      objective_units: ['kg'],
+      remediation: { passed: false },
+      traffic: { model_build: { engine_id: 'sumo' } },
+    };
+    const view = { research_identity, model_build: model };
+    expect(() => verifyEvaluationRecord(record, summary, view, fixtureContext)).not.toThrow();
+    for (const changed of [
+      { ...record, optimization_run_id: 'foreign' },
+      { ...record, evaluation_id: 'eval-0001' },
+      { ...record, objective_units: undefined },
+      { ...record, optimizer_F: [2] },
+      { ...record, model_build: { ...model, config_sha256: 'other' } },
+    ])
+      expect(() => verifyEvaluationRecord(changed, summary, view, fixtureContext)).toThrow();
+    expect(() =>
+      verifyEvaluationRecord(
+        record,
+        { ...summary, native_concentration_sha256: 'wrong' },
+        view,
+        fixtureContext,
+      ),
+    ).toThrow();
+  });
   it('realigns permuted IDs and checks original XYZ, missing cells and repeated IDs', () => {
     expect(
       alignCells(cells, {
