@@ -44,6 +44,7 @@ const props = defineProps({
   routes: { type: Boolean, default: true },
   selectedVehicle: { type: String, default: null },
   taskStates: { type: Array, default: () => [] },
+  domainCamera: { type: Boolean, default: false },
   selected: { type: Number, default: null },
 });
 
@@ -72,7 +73,7 @@ const visiblePumps = ref(0);
 let width = 0;
 let height = 0;
 let pending = 0;
-let focus = 'scene';
+let focus = props.domainCamera ? 'domain' : 'scene';
 let view = 'iso';
 let pointerStart;
 let contourValues, contourThreshold;
@@ -657,14 +658,14 @@ watch(
   ([mode], [lastMode]) => {
     arrange();
     updateLayers();
-    fit(mode !== lastMode ? 'scene' : focus);
+    fit(mode !== lastMode ? (props.domainCamera ? 'domain' : 'scene') : focus);
   },
 );
 
 defineExpose({
   fit: (target) => fit(target),
   orient: (orientation) => fit(focus, orientation, false),
-  reset: () => fit('scene', 'iso', false),
+  reset: () => fit(props.domainCamera ? 'domain' : 'scene', 'iso', false),
 });
 
 onUnmounted(() => {

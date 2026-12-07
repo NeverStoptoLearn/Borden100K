@@ -15,6 +15,7 @@ import { replayClock } from './replay/researchPlayback';
 import { inLocalRange, replayEvents, taskAtFrame } from './replay/replayEvents';
 
 const props = defineProps({ search: { type: String, default: '' }, from: String });
+const emit = defineEmits(['open-evaluation']);
 const launchQuery = new URLSearchParams(props.search);
 const researchMode = launchQuery.get('source') === 'research-v8';
 const replay = shallowRef(null);
@@ -380,6 +381,11 @@ onUnmounted(() => {
 function back() {
   history.back();
 }
+
+function openEvaluation() {
+  playback?.pause();
+  emit('open-evaluation', snapshotFrame.value?.acceptedSeconds ?? 0);
+}
 </script>
 
 <template>
@@ -423,6 +429,12 @@ function back() {
           返回{{ from === 'hydro' ? '地下科学' : '地图' }}
         </button>
         <a v-if="researchMode" href="/">原 v8 地图与分屏</a>
+        <a
+          v-if="researchMode"
+          href="/science/?view=evaluation&amp;source=research-v8"
+          @click.prevent="openEvaluation"
+          >治理评价</a
+        >
         <a v-else-if="from !== 'map'" href="/">区域地图</a>
         <a :href="hydroHref">{{ from === 'hydro' ? '同步帧到地下科学' : '地下科学' }}</a>
         <a v-if="researchMode" href="/science/?view=twin3d">发行版综合三维</a>
