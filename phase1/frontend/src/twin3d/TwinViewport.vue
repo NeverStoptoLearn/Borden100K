@@ -7,6 +7,7 @@ import { cellVisible } from '../hydro3d/displayScale';
 import { buildIsosurface } from '../hydro3d/isosurface';
 import { contourMesh } from '../hydro3d/renderMeshes';
 import { buildDispatch } from './assets/dispatchRender';
+import { buildPumpMarkers } from './assets/pumpMarkers';
 import {
   buildLinks,
   buildSubsurface,
@@ -42,6 +43,7 @@ const props = defineProps({
   business: { type: Array, default: () => [] },
   routes: { type: Boolean, default: true },
   selectedVehicle: { type: String, default: null },
+  taskStates: { type: Array, default: () => [] },
   selected: { type: Number, default: null },
 });
 
@@ -65,6 +67,8 @@ const inverse = new T.Matrix4();
 let scene, renderer, camera, controls, resize, surfaceGroup, hydroGroup, surface, hydro, links;
 let dispatch;
 const trafficCounts = ref({ visible: 0, trailCount: 0 });
+let updatePumps;
+const visiblePumps = ref(0);
 let width = 0;
 let height = 0;
 let pending = 0;
@@ -73,6 +77,8 @@ let view = 'iso';
 let pointerStart;
 let contourValues, contourThreshold;
 let setupMs, isoMs;
+let fieldUpdates = 0;
+let isoBuilds = 0;
 
 function labelRef(element, id, kind) {
   const key = kind + ':' + id;
@@ -226,6 +232,8 @@ function draw() {
     buffers: String(buffers),
     drawCalls: String(drawCalls),
     renderTriangles: String(renderTriangles),
+    fieldUpdates: String(fieldUpdates),
+    isoBuilds: String(isoBuilds),
   });
   drawLabels();
   drawCompass();
@@ -247,6 +255,7 @@ function redraw() {
 
 function updateValues() {
   if (!hydro) return;
+  fieldUpdates++;
   const { field, contour } = hydro;
   let count = 0;
   region.makeEmpty();
@@ -276,6 +285,7 @@ function updateValues() {
     contour.geometry = contourMesh(vertices, hydro.transform);
     triangles.value = contour.geometry.index.count / 3;
     isoMs = performance.now() - started;
+    isoBuilds++;
     contourValues = props.values;
     contourThreshold = props.threshold;
   }
@@ -292,9 +302,12 @@ function updateSelection() {
   }
   for (const { well, surface: surfacePoint, underground, connector } of links) {
     const chosen = well.cellId === props.selected;
-    underground.material.color.set(chosen ? '#ffe39b' : '#9de9de');
-    surfacePoint?.material.color.set(chosen ? '#ffe39b' : '#8de0d7');
-    connector?.material.color.set(chosen ? '#ffe39b' : '#80d6d4');
+    const pumping = props.taskStates.some(
+      ({ active, assignment }) => active && assignment.well_id === well.id,
+    );
+    underground.material.color.set(pumping ? '#57ff9b' : chosen ? '#ffe39b' : '#9de9de');
+    surfacePoint?.material.color.set(pumping ? '#57ff9b' : chosen ? '#ffe39b' : '#8de0d7');
+    connector?.material.color.set(pumping ? '#57ff9b' : chosen ? '#ffe39b' : '#80d6d4');
   }
   styleEngineering();
   redraw();
@@ -353,6 +366,12 @@ function updateDispatch() {
   if (!dispatch) return;
   trafficCounts.value = dispatch.update(props.replayFrame);
   redraw();
+}
+
+function updateEquipment() {
+  if (!updatePumps) return;
+  visiblePumps.value = updatePumps(props.taskStates, props.mode === 'xray');
+  updateSelection();
 }
 
 function updateLayers() {
@@ -581,6 +600,7 @@ onMounted(() => {
     surface = buildSurface(surfaceGroup, props.spatial);
     if (props.spatial.surface?.renderTerrain === false) {
       dispatch = buildDispatch(surfaceGroup, props.spatial, props.business);
+      updatePumps = buildPumpMarkers(surfaceGroup, props.spatial, props.business);
       updateDispatch();
     }
     hydro = buildSubsurface(hydroGroup, props.geometry);
@@ -599,6 +619,7 @@ onMounted(() => {
     updateValues();
     updateLayers();
     updateSelection();
+    updateEquipment();
     resize = new ResizeObserver(measure);
     resize.observe(host.value);
     measure();
@@ -616,6 +637,7 @@ watch(
   updateSelection,
 );
 watch(() => props.replayFrame, updateDispatch);
+watch(() => [props.taskStates, props.mode], updateEquipment);
 watch(
   () => [
     props.surfaceOpacity,
@@ -677,6 +699,7 @@ onUnmounted(() => {
     :data-vehicle-meshes="dispatch?.meshCount ?? 0"
     :data-planned-segments="surfaceMode && routes ? (dispatch?.plannedSegments ?? 0) : 0"
     :data-actual-trail-points="surfaceMode && routes ? trafficCounts.trailCount : 0"
+    :data-device-markers="surfaceMode ? visiblePumps : 0"
     :data-subsurface-visible="hydroMode"
     :data-vertical-scale="verticalScale"
   >

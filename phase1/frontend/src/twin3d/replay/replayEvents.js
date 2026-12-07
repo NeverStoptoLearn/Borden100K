@@ -43,31 +43,31 @@ export function taskAtFrame(row, frame, bounds) {
       ? '待执行'
       : phase === 'pending'
         ? '运输中'
-        : seconds === event.vehicle_arrival_s
-          ? '已到达'
-          : seconds < event.unload_complete_s
-            ? '卸载中'
-            : seconds < event.install_complete_s
-              ? '安装中'
-              : seconds === event.install_complete_s
-                ? '安装完成'
-                : phase === 'waiting'
-                  ? '等待启泵'
-                  : active
-                    ? '抽水运行'
-                    : '抽水结束';
+        : active
+          ? '抽水运行'
+          : phase === 'stopped'
+            ? '抽水结束'
+            : seconds === event.vehicle_arrival_s
+              ? '已到达'
+              : seconds < event.unload_complete_s
+                ? '卸载中'
+                : seconds < event.install_complete_s
+                  ? '安装中'
+                  : seconds === event.install_complete_s
+                    ? '安装完成'
+                    : '等待启泵';
   const device =
     seconds < event.unload_complete_s
       ? '尚未部署'
       : seconds < event.install_complete_s
         ? '安装中'
-        : seconds === event.install_complete_s
-          ? '已安装'
-          : phase === 'waiting'
-            ? '等待启动'
-            : active
-              ? '运行中'
-              : '已停止';
+        : active
+          ? '运行中'
+          : phase === 'stopped'
+            ? '已停止'
+            : seconds === event.install_complete_s
+              ? '已安装'
+              : '等待启动';
   const vehicleState =
     seconds < event.leg_depart_s
       ? '待出发'

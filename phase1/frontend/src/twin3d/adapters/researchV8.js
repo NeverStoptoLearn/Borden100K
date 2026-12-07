@@ -141,11 +141,12 @@ export function verifyAcceptedFrame(data, science, requestedSeconds, objects) {
       seconds === requestedSeconds,
     '研究版已接受回放帧身份不一致',
   );
-  const nativeIndex = researchFrameIndex(samples.times_day, seconds);
   const archiveSample = view.times_s.findLastIndex((value) => value <= seconds);
+  const nativeIndex = researchFrameIndex(samples.times_day, 0) + archiveSample;
   const nativeSeconds = (samples.times_day[nativeIndex] - archive.referenceDay) * 86400;
   requireProof(
-    archiveSample === data.frame_index &&
+    archiveSample >= 0 &&
+      archiveSample === data.frame_index &&
       Math.abs(data.sample_time_s - nativeSeconds) < 1e-6 &&
       Math.abs(data.sampling_lag_s - (seconds - data.sample_time_s)) < 1e-6 &&
       data.C?.length === samples.cell_ids.length &&

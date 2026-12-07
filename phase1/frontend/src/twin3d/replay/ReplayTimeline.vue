@@ -15,6 +15,7 @@ const visibleEvents = computed(() =>
   props.events.filter((entry) => entry.seconds <= props.state.end),
 );
 const accepted = computed(() => props.state.accepted?.acceptedSeconds ?? 0);
+const windowEnd = computed(() => props.state.end);
 const previous = computed(() =>
   visibleEvents.value.findLast((row) => row.seconds < accepted.value),
 );
@@ -27,14 +28,14 @@ const lanes = [
 ];
 const nativeMarks = computed(() =>
   props.nativeTimes
-    .filter((seconds) => seconds <= props.state.end)
+    .filter((seconds) => seconds <= windowEnd.value)
     .map(
       (seconds) =>
         `linear-gradient(90deg, #608486 0 1px, transparent 1px) ${position(seconds)} / 1px 6px no-repeat`,
     )
     .join(','),
 );
-const position = (seconds) => `${(100 * seconds) / props.state.end}%`;
+const position = (seconds) => `${(100 * seconds) / windowEnd.value}%`;
 function exact() {
   const value = Number(decimal.value);
   if (decimal.value !== '' && Number.isFinite(value)) emit('seek', value);
