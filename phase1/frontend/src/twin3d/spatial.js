@@ -1,7 +1,7 @@
 import { dataBounds, elevationAt, surfaceTriangles } from '../mapGeometry';
 import { hydroDisplayXY } from '../spatial';
 import { makeHydroLink, mapWellForHydro } from '../hydro3d/viewLink';
-import { buildEngineeringAssets } from './assets/catalog';
+import { buildEngineeringAssets, buildResearchEngineeringAssets } from './assets/catalog';
 
 const point2 = (point) =>
   Array.isArray(point) && point.length === 2 && point.every(Number.isFinite);
@@ -101,19 +101,22 @@ function drapeLine([a, b], grid, atSurface) {
   return vertices.slice(1).map((point, i) => [vertices[i], point]);
 }
 
-function buildSurface(display, mappedBoundary, wells) {
+function buildSurface(display, mappedBoundary, wells, researchTasks = null) {
   const { grid } = display.terrain ?? {};
-  const gridExtent = gridBounds(grid);
-  const footprint = dataBounds([...mappedBoundary, ...wells.map((well) => well.position_m)]);
+  const research = researchTasks !== null;
+  const gridExtent = research ? display.extent_m : gridBounds(grid);
+  const footprint = dataBounds([
+    ...mappedBoundary,
+    ...wells.map((well) => well.position_m),
+    ...(researchTasks ?? []).map((row) => row.point),
+  ]);
   const span = Math.max(footprint[2] - footprint[0], footprint[3] - footprint[1]);
   const marginM = span * 0.18;
   const wanted = footprint.map((value, i) => value + (i < 2 ? -marginM : marginM));
   const bounds = intersectBounds(intersectBounds(wanted, gridExtent), display.extent_m);
-  const triangles = localTriangles(display, bounds);
-  if (!triangles.length) throw Error('当前地下模型展示位置不在发布地表高程网格范围内');
-
   const [minX, minY, maxX, maxY] = bounds;
-  const atSurface = ([x, y]) => [x, y, elevationAt(display, x, y)];
+  if (!(minX < maxX && minY < maxY)) throw Error('展示局部范围缺少有效覆盖');
+  const atSurface = ([x, y]) => [x, y, research ? 0 : elevationAt(display, x, y)];
   const outlines = [
     [minX, minY],
     [maxX, minY],
@@ -121,40 +124,58 @@ function buildSurface(display, mappedBoundary, wells) {
     [minX, maxY],
     [minX, minY],
   ];
+  const corners = outlines.map(atSurface);
+  // For v8 this is an internal clipping domain. The renderer omits its fill.
+  const triangles = research
+    ? [
+        [corners[0], corners[1], corners[2]],
+        [corners[0], corners[2], corners[3]],
+      ]
+    : localTriangles(display, bounds);
+  if (!triangles.length) throw Error('当前地下模型展示位置不在发布地表高程网格范围内');
+  const drape = (segment) =>
+    research ? [segment.map(atSurface)] : drapeLine(segment, grid, atSurface);
   const boundary = outlines
     .slice(1)
-    .flatMap((point, i) =>
-      drapeLine([outlines[i], point], grid, atSurface).map(([start]) => start),
-    );
+    .flatMap((point, i) => drape([outlines[i], point]).map(([start]) => start));
   boundary.push(atSurface(outlines.at(-1)));
   const roads = (display.roads ?? []).flatMap((road) => {
     const segments = road.points.slice(1).flatMap((point, i) => {
       const clipped = clipLine(road.points[i], point, bounds);
-      return clipped ? drapeLine(clipped, grid, atSurface) : [];
+      return clipped ? drape(clipped) : [];
     });
     return segments.length ? [{ id: road.edge_id, roadClass: road.road_class, segments }] : [];
   });
   const mappedWellIds = new Set(wells.map((well) => well.id));
-  const taskLocations = (display.task_locations ?? []).flatMap((task) => {
-    const point = [task.position_m?.x_m, task.position_m?.y_m];
-    return task.synthetic === true && mappedWellIds.has(task.well_id) && inBounds(point, bounds)
-      ? [{ id: task.task_id, wellId: task.well_id, point: atSurface(point) }]
-      : [];
-  });
+  const taskLocations = research
+    ? researchTasks
+        .filter((row) => inBounds(row.point, bounds))
+        .map((row) => ({ ...row, point: atSurface(row.point) }))
+    : (display.task_locations ?? []).flatMap((task) => {
+        const point = [task.position_m?.x_m, task.position_m?.y_m];
+        return task.synthetic === true && mappedWellIds.has(task.well_id) && inBounds(point, bounds)
+          ? [{ id: task.task_id, wellId: task.well_id, point: atSurface(point) }]
+          : [];
+      });
   const wellPoints = new Map(
     wells
       .filter((well) => inBounds(well.position_m, bounds))
       .map((well) => [well.id, atSurface(well.position_m)]),
   );
   return {
-    source: 'scene-display / terrain.grid',
-    interpolation: 'source-grid-triangles',
-    grid: {
-      nx: grid.nx,
-      ny: grid.ny,
-      origin_m: [...grid.origin_m],
-      spacing_m: [...grid.spacing_m],
-    },
+    source: research
+      ? 'verified v8 projected road and work locations'
+      : 'scene-display / terrain.grid',
+    renderTerrain: !research,
+    interpolation: research ? 'display-plane-only' : 'source-grid-triangles',
+    grid: research
+      ? null
+      : {
+          nx: grid.nx,
+          ny: grid.ny,
+          origin_m: [...grid.origin_m],
+          spacing_m: [...grid.spacing_m],
+        },
     bounds,
     marginM,
     triangles,
@@ -162,7 +183,7 @@ function buildSurface(display, mappedBoundary, wells) {
     atSurface,
     projectLine(a, b) {
       const clipped = clipLine(a.slice(0, 2), b.slice(0, 2), bounds);
-      return clipped ? drapeLine(clipped, grid, atSurface) : [];
+      return clipped ? drape(clipped) : [];
     },
     roads,
     taskLocations,
@@ -218,12 +239,40 @@ export function buildTwinSpatial(replay, geometry, hydroWells) {
       mappedWells,
     );
   }
-  const bounds = surface?.bounds ?? dataBounds(geometry.boundary);
-  const origin = [(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2];
-  const hydroTopM = geometry.top;
   const assets = surface
     ? buildEngineeringAssets(display, surface, wells, replay.status)
     : new Map();
+  return createSpatialFrame(geometry, wells, surface, placement, assets, georeferenceStatus);
+}
+
+export function buildResearchSpatial(geometry, hydroWells, verified = null) {
+  const wells = [...hydroWells.wellsById.values()];
+  if (!verified) return createSpatialFrame(geometry, wells, null, null, new Map(), 'unavailable');
+  const { identity, display, placement, business } = verified;
+  const mapped = business.map(({ assignment }) => ({
+    id: assignment.well_id,
+    position_m: assignment.well_projected_xy_m,
+  }));
+  const taskLocations = business.map(({ event }) => ({
+    id: event.task_id,
+    wellId: event.well_id,
+    point: event.actual_access_projected_xy_m,
+    source: '归档方案时间线 · actual_access_projected_xy_m',
+  }));
+  const surface = buildSurface(
+    display,
+    geometry.boundary.map((point) => hydroDisplayXY(point, placement)),
+    mapped,
+    taskLocations,
+  );
+  const assets = buildResearchEngineeringAssets(display, surface, wells, identity);
+  return createSpatialFrame(geometry, wells, surface, placement, assets, 'view_only');
+}
+
+function createSpatialFrame(geometry, wells, surface, placement, assets, georeferenceStatus) {
+  const bounds = surface?.bounds ?? dataBounds(geometry.boundary);
+  const origin = [(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2];
+  const hydroTopM = geometry.top;
   return {
     surface,
     assets,

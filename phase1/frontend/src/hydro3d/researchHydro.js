@@ -127,7 +127,12 @@ export function researchFrameIndex(timesDay, scenarioSeconds = 0) {
   return index;
 }
 
-export async function loadResearchHydro({ fetcher = fetch, signal, scenarioSeconds = 0 } = {}) {
+export async function loadResearchHydro({
+  fetcher = fetch,
+  signal,
+  scenarioSeconds = 0,
+  includeMetadata = false,
+} = {}) {
   const base = '/api/v2/research-jobs/' + archive.runId;
   async function read(path, format = 'json') {
     const response = await fetcher(base + path, { signal });
@@ -219,5 +224,6 @@ export async function loadResearchHydro({ fetcher = fetch, signal, scenarioSecon
       networkSha256: archive.networkSha256,
     },
     initialFrameIndex: researchFrameIndex(times, scenarioSeconds),
+    ...(includeMetadata ? { archiveMetadata: { job, view, snapshot, solution } } : {}),
   };
 }

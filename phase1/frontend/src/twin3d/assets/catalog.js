@@ -16,6 +16,29 @@ export function buildEngineeringAssets(display, surface, wells, identity) {
     display.hydro_placement?.view_only !== true
   )
     throw Error('工程资产与合成场景身份不一致');
+  return registerEngineering(display, surface, wells, identity);
+}
+
+export function buildResearchEngineeringAssets(display, surface, wells, identity) {
+  if (
+    identity.source_type !== 'research-v2' ||
+    identity.contract_version !== 'research-v2' ||
+    identity.scenario_id !== 'borden_reference_100k' ||
+    identity.scenario_version !== 8 ||
+    identity.scenario_id !== display.scenario_id ||
+    identity.scenario_version !== display.scenario_version ||
+    identity.spatial_mapping_status !== 'view_only' ||
+    display.coordinate_frame !== 'wgs84_projected' ||
+    display.hydro_placement?.view_only !== true
+  )
+    throw Error('工程资产与 v8 展示身份不一致');
+  return registerEngineering(display, surface, wells, {
+    ...identity,
+    coordinate_frame: 'EPSG:32617',
+  });
+}
+
+function registerEngineering(display, surface, wells, identity) {
   const { assets, register } = assetRegistry(identity);
   for (const road of roadMeshes(surface.roads, surface)) {
     register('road', road.ids, 'published', reference('roads[].points / road_class'), {
@@ -89,19 +112,27 @@ export function buildEngineeringAssets(display, surface, wells, identity) {
   }
   for (const well of wells) {
     if (surface.wellPoints.has(well.id))
-      register('wellhead', [well.id], 'schematic', reference('wells + bound hydro cell'), {
-        label: well.id,
-        cellId: well.cellId,
-        wellId: well.id,
-        point: surface.wellPoints.get(well.id),
-      });
+      register(
+        'wellhead',
+        [well.id],
+        'schematic',
+        identity.source_type === 'research-v2'
+          ? '研究方案井 + 快照接入点 + NPZ'
+          : reference('wells + bound hydro cell'),
+        {
+          label: well.id,
+          cellId: well.cellId,
+          wellId: well.id,
+          point: surface.wellPoints.get(well.id),
+        },
+      );
   }
   for (const task of surface.taskLocations) {
     register(
       'task',
       [task.id, task.wellId],
       'schematic',
-      reference('task_locations[].task_id / well_id'),
+      task.source ?? reference('task_locations[].task_id / well_id'),
       {
         label: task.id,
         wellId: task.wellId,

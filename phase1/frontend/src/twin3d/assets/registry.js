@@ -20,7 +20,7 @@ export function assetRegistry(identity) {
         source_reference: reference,
         scenario_id: identity.scenario_id,
         scenario_version: identity.scenario_version,
-        coordinate_frame: 'synthetic_local_m',
+        coordinate_frame: identity.coordinate_frame ?? 'synthetic_local_m',
         display_only: true,
         ...details,
       });
