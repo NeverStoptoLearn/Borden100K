@@ -89,6 +89,11 @@ Open the [integrated 3D workbench](docs/development/twin3d-v2.0.2.md)
 (`/?view=twin3d`) to explore the local synthetic terrain, engineering roads, linked wells and
 native groundwater concentration in a single scene.
 
+For an existing Borden v8 research archive, open
+[`/science/?view=twin3d&source=research-v8`](docs/development/twin3d-v2.0.3.md)
+through the local workspace portal. The research view combines local roads, the selected
+well and worksite, and native groundwater concentration at two archived replay times.
+
 ## Project layout
 
 ```text
