@@ -245,5 +245,32 @@ describe('pinned research data adapter', () => {
       verifyAcceptedFrame({ ...frame, evaluation_id: 'eval-0001' }, science, 690, objects),
     ).toThrow();
     expect(() => verifyAcceptedFrame(frame, science, 691, objects)).toThrow();
+    const seconds = 600 - 1e-8;
+    const exactBeforeBoundary = {
+      ...frame,
+      scenario_time_s: seconds,
+      sampling_lag_s: seconds,
+      sample_time_s: 0,
+      frame_index: 0,
+      C: [5],
+      well_states: [{ ...timing, phase: 'pending' }],
+      traffic: { ...frame.traffic, scenario_time_s: seconds, vehicles: [] },
+    };
+    expect(verifyAcceptedFrame(exactBeforeBoundary, science, seconds, objects).nativeIndex).toBe(1);
+    const foreignTrail = {
+      ...frame.traffic,
+      trails: [
+        {
+          vehicle_id: 'wrong',
+          points_m: [
+            [0, 0],
+            [1, 1],
+          ],
+        },
+      ],
+    };
+    expect(() =>
+      verifyAcceptedFrame({ ...frame, traffic: foreignTrail }, science, 690, objects),
+    ).toThrow();
   });
 });

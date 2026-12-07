@@ -25,3 +25,4 @@ tests/*
 !tests/twin3d*.test.js
 !e2e/
 !e2e/hydro3d-*
+!e2e/twin3d-*.mjs

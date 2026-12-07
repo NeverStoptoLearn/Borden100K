@@ -101,7 +101,11 @@ export function bindResearchObjects(solution, snapshot, roads) {
           Number.isFinite(value) && value >= (order[i - 1] ?? 0) && value <= archive.horizon,
       ) &&
         event.pump_stop_s - event.pump_start_s === row.pump_duration_s &&
-        snapshot.road_net_offset_m?.length === 2 &&
+        finiteXY(snapshot.road_net_offset_m) &&
+        (event.vehicle_release_s === undefined ||
+          (Number.isFinite(event.vehicle_release_s) &&
+            event.vehicle_release_s >= event.vehicle_arrival_s &&
+            event.vehicle_release_s <= archive.horizon)) &&
         event.road_stop_position_sumo_m.every(
           (v, i) =>
             Math.abs(v - snapshot.road_net_offset_m[i] - event.actual_access_projected_xy_m[i]) <
@@ -109,7 +113,15 @@ export function bindResearchObjects(solution, snapshot, roads) {
         ),
       'v8 作业时序或 SUMO 坐标偏移不一致',
     );
-    return { assignment: row, event, vehicle, task };
+    const planned = row.route.points_sumo_m;
+    requireProof(
+      planned === undefined ||
+        (Array.isArray(planned) && planned.length > 1 && planned.every(finiteXY)),
+      'v8 方案路线坐标无效',
+    );
+    const route =
+      planned?.map((point) => point.map((value, i) => value - snapshot.road_net_offset_m[i])) ?? [];
+    return { assignment: row, event, vehicle, task, route, netOffset: snapshot.road_net_offset_m };
   });
 }
 
@@ -129,11 +141,12 @@ export function verifyAcceptedFrame(data, science, requestedSeconds, objects) {
       seconds === requestedSeconds,
     '研究版已接受回放帧身份不一致',
   );
-  const nativeIndex = researchFrameIndex(samples.times_day, seconds);
   const archiveSample = view.times_s.findLastIndex((value) => value <= seconds);
+  const nativeIndex = researchFrameIndex(samples.times_day, 0) + archiveSample;
   const nativeSeconds = (samples.times_day[nativeIndex] - archive.referenceDay) * 86400;
   requireProof(
-    archiveSample === data.frame_index &&
+    archiveSample >= 0 &&
+      archiveSample === data.frame_index &&
       Math.abs(data.sample_time_s - nativeSeconds) < 1e-6 &&
       Math.abs(data.sampling_lag_s - (seconds - data.sample_time_s)) < 1e-6 &&
       data.C?.length === samples.cell_ids.length &&
@@ -145,7 +158,7 @@ export function verifyAcceptedFrame(data, science, requestedSeconds, objects) {
     '研究版回放浓度与对应的原生 NPZ 不一致',
   );
   const traffic = data.traffic;
-  const assignments = new Set(objects.map((row) => row.vehicle.vehicle_id));
+  const assignments = new Map(objects.map((row) => [row.vehicle.vehicle_id, row]));
   requireProof(
     traffic?.source === 'actual_SUMO' &&
       traffic.scenario_time_s === seconds &&
@@ -153,15 +166,29 @@ export function verifyAcceptedFrame(data, science, requestedSeconds, objects) {
       traffic.evaluation_id === archive.evaluationId &&
       traffic.network_sha256 === archive.networkSha256 &&
       Array.isArray(traffic.vehicles) &&
+      new Set(traffic.vehicles.map((row) => row.vehicle_id)).size === traffic.vehicles.length &&
       traffic.vehicles.every(
         (row) =>
           assignments.has(row.vehicle_id) &&
           row.id === row.vehicle_id &&
           finiteXY(row.position_m) &&
           Number.isFinite(row.sample_time_s) &&
+          row.sample_time_s >= 0 &&
           row.sample_time_s <= seconds,
       ),
     '研究版实际 SUMO 时刻或车辆身份不一致',
+  );
+  const trails = uniqueBy(traffic.trails ?? [], 'vehicle_id');
+  requireProof(
+    [...trails.values()].every(
+      (row) =>
+        traffic.vehicles.some((vehicle) => vehicle.vehicle_id === row.vehicle_id) &&
+        Array.isArray(row.points_m) &&
+        row.points_m.length >= 2 &&
+        row.points_m.length <= 121 &&
+        row.points_m.every(finiteXY),
+    ),
+    '研究版实际 SUMO 轨迹无效',
   );
   const phases = uniqueBy(data.well_states, 'task_id');
   requireProof(
@@ -190,7 +217,22 @@ export function verifyAcceptedFrame(data, science, requestedSeconds, objects) {
     acceptedSeconds: seconds,
     sampleSeconds: data.sample_time_s,
     nativeIndex,
-    vehicles: traffic.vehicles,
+    samplingLag: data.sampling_lag_s,
+    vehicles: traffic.vehicles.map((row) => {
+      const bound = assignments.get(row.vehicle_id);
+      const points = trails.get(row.vehicle_id)?.points_m ?? [];
+      const [x, y] = row.position_m;
+      const past =
+        seconds < bound.event.vehicle_arrival_s
+          ? points.findLast(([px, py]) => Math.hypot(x - px, y - py) > 0.05)
+          : null;
+      return {
+        ...row,
+        sumoPosition: row.position_m.map((value, i) => value + bound.netOffset[i]),
+        heading: past ? Math.atan2(x - past[0], y - past[1]) : null,
+      };
+    }),
+    trails: [...trails.values()],
     vehicleSampling: traffic.vehicle_sampling,
     phases,
   };
@@ -198,7 +240,9 @@ export function verifyAcceptedFrame(data, science, requestedSeconds, objects) {
 
 export async function loadResearchSnapshot(science, seconds, options) {
   requireProof(
-    Number.isFinite(seconds) && seconds >= 0 && seconds <= archive.horizon,
+    Number.isFinite(seconds) &&
+      seconds >= 0 &&
+      seconds <= science.archiveMetadata.view.times_s.at(-1),
     '研究版回放请求超出归档时域',
   );
   const frame = await json(

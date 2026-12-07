@@ -150,7 +150,13 @@ async function shot(page, name) {
     await shot(page, '09-underground');
     await button(page, '综合').click();
     const t0 = performance.now();
-    await page.getByLabel('研究归档回放时刻').selectOption('1380');
+    const preciseTime = page.getByLabel('精确跳转秒数');
+    if (await preciseTime.count()) {
+      await preciseTime.fill('1380');
+      await button(page, '跳转').click();
+    } else {
+      await page.getByLabel('研究归档回放时刻').selectOption('1380');
+    }
     await expectAttribute(clock(page), 'data-requested-seconds', 1380);
     await expectAttribute(clock(page), 'data-accepted-seconds', 1380);
     await expectAttribute(clock(page), 'data-sample-seconds', 1200);

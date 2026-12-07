@@ -91,8 +91,9 @@ native groundwater concentration in a single scene.
 
 For an existing Borden v8 research archive, open
 [`/science/?view=twin3d&source=research-v8`](docs/development/twin3d-v2.0.3.md)
-through the local workspace portal. The research view combines local roads, the selected
-well and worksite, and native groundwater concentration at two archived replay times.
+through the local workspace portal. The [V2.1 replay controls](docs/development/twin3d-v2.1.md)
+use one timeline for archived SUMO dispatch, task events, pumping, and native groundwater
+concentration across the 48-hour evaluation.
 
 ## Project layout
 

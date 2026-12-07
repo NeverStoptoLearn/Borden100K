@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef } from 'vue';
 import TwinViewport from './TwinViewport.vue';
 import { loadReleaseTwin } from './adapters/releaseAdapter';
 import { loadResearchSnapshot, loadResearchTwin } from './adapters/researchV8';
@@ -10,26 +10,37 @@ import { defaultReplayRun, modeLabel } from '../runSelection';
 import { identity, latestRequests, requestJSON } from '../sceneClient';
 import { dataBounds } from '../mapGeometry';
 import { roadStatus } from './assets/registry';
+import ReplayTimeline from './replay/ReplayTimeline.vue';
+import { replayClock } from './replay/researchPlayback';
+import { inLocalRange, replayEvents, taskAtFrame } from './replay/replayEvents';
 
 const props = defineProps({ search: { type: String, default: '' }, from: String });
 const launchQuery = new URLSearchParams(props.search);
 const researchMode = launchQuery.get('source') === 'research-v8';
-const researchSeconds = ref(690);
-const snapshotFrame = shallowRef(null);
-const snapshotError = ref('');
-const snapshotBusy = ref(false);
+const replay = shallowRef(null);
+const snapshotFrame = computed(() => replay.value?.accepted ?? run.value?.snapshotFrame);
+const researchSeconds = computed(
+  () => replay.value?.requested ?? snapshotFrame.value?.acceptedSeconds,
+);
+let playback;
 const sourceIsPortal = location.pathname === '/science/';
 const requests = latestRequests();
-const snapshots = latestRequests();
 const scenes = ref([]);
 const sceneId = ref('');
 const version = ref(0);
 const runId = ref('');
 const runs = ref([]);
 const run = shallowRef(null);
-const frameIndex = ref(0);
+const releaseFrame = ref(0);
+const frameIndex = computed(() =>
+  researchMode
+    ? (snapshotFrame.value?.nativeIndex ?? run.value?.initialFrameIndex ?? 0)
+    : releaseFrame.value,
+);
 const selected = ref(null);
 const selectedAsset = ref(null);
+const selectedVehicle = ref(null);
+const routes = ref(true);
 const busy = ref(false);
 const error = ref('');
 const viewport = ref(null);
@@ -122,6 +133,22 @@ const relatedEdge = computed(() => {
   );
 });
 const snapshotVehicles = computed(() => snapshotFrame.value?.vehicles ?? []);
+const taskStates = computed(() =>
+  (run.value?.business ?? [])
+    .map((row) => taskAtFrame(row, snapshotFrame.value, run.value.spatial.surface?.bounds))
+    .filter(Boolean),
+);
+const stageTask = computed(
+  () =>
+    taskStates.value.find(({ assignment }) => assignment.cell_id === selected.value) ??
+    taskStates.value[0],
+);
+const nativeTimes = computed(() => run.value?.archiveMetadata?.view.times_s ?? []);
+const horizon = computed(() => nativeTimes.value.at(-1) ?? 0);
+const events = computed(() => replayEvents(run.value?.business ?? [], horizon.value));
+const deploymentEnd = computed(() =>
+  Math.max(0, ...(run.value?.business ?? []).map(({ event }) => event.pump_start_s)),
+);
 const groundStatus = computed(() =>
   activeAsset.value?.asset_type === 'road'
     ? researchMode
@@ -151,7 +178,7 @@ const hydroHref = computed(() => {
   if (researchMode)
     return (
       '/science/?view=hydro3d&research_archive=v8&scenario_s=' +
-      (snapshotFrame.value?.acceptedSeconds ?? researchSeconds.value)
+      (snapshotFrame.value?.acceptedSeconds ?? 0)
     );
   if (!run.value) return '/?view=hydro3d';
   const wellId = linkedWells.value.find((well) => mapWellForHydro(run.value, well.id))?.id ?? null;
@@ -162,6 +189,7 @@ function chooseCell(id) {
   if (id === null || run.value?.geometry.cellsById.has(id)) {
     selected.value = id;
     selectedAsset.value = null;
+    selectedVehicle.value = null;
   }
 }
 function chooseAsset(id) {
@@ -169,11 +197,33 @@ function chooseAsset(id) {
   const asset = run.value?.spatial.assets.get(id);
   if (!asset) return;
   selectedAsset.value = id;
+  selectedVehicle.value = null;
   selected.value = asset.cellId ?? null;
 }
 function chooseVehicle(id) {
   const row = run.value?.business?.find((item) => item.vehicle.vehicle_id === id);
-  if (row) chooseCell(row.assignment.cell_id);
+  if (row) {
+    chooseCell(row.assignment.cell_id);
+    selectedVehicle.value = id;
+  }
+}
+
+async function focusVehicle(row) {
+  chooseVehicle(row.vehicle_id);
+  await nextTick();
+  viewport.value?.fit('vehicle');
+}
+
+async function focusTask(assignment, well = false) {
+  const target = assets.value.find((row) =>
+    well
+      ? row.asset_type === 'wellhead' && row.wellId === assignment.well_id
+      : row.asset_type === 'task' && row.source_ids.includes(assignment.task_id),
+  );
+  if (target) chooseAsset(target.asset_id);
+  selected.value = assignment.cell_id;
+  await nextTick();
+  viewport.value?.fit('selection');
 }
 function resetCamera() {
   orientation.value = 'iso';
@@ -181,7 +231,7 @@ function resetCamera() {
 }
 function goFrame(index) {
   if (Number.isInteger(index) && index >= 0 && index < run.value?.concentration.times_day.length)
-    frameIndex.value = index;
+    releaseFrame.value = index;
 }
 function setSeparation(value) {
   if (Number.isFinite(value)) separation.value = Math.max(0, Math.min(600, value));
@@ -210,7 +260,7 @@ async function selectRun(link = null) {
     const replay = await loadReleaseTwin(id, { scene, link, signal: tx.signal });
     if (!tx.current()) return;
     const { navigation, spatial } = replay;
-    frameIndex.value =
+    releaseFrame.value =
       navigation?.frameIndex ??
       Math.max(
         0,
@@ -264,24 +314,6 @@ async function selectScene(latest = false, link = null) {
   }
 }
 
-async function setResearchTime(seconds) {
-  if (!run.value?.business?.length) return;
-  const tx = snapshots.begin();
-  researchSeconds.value = seconds;
-  snapshotError.value = '';
-  snapshotBusy.value = true;
-  try {
-    const accepted = await loadResearchSnapshot(run.value, seconds, { signal: tx.signal });
-    if (!tx.current()) return;
-    snapshotFrame.value = accepted;
-    frameIndex.value = accepted.nativeIndex;
-  } catch (cause) {
-    if (tx.current()) snapshotError.value = cause.message;
-  } finally {
-    if (tx.current()) snapshotBusy.value = false;
-  }
-}
-
 onMounted(async () => {
   const tx = requests.begin();
   busy.value = true;
@@ -294,16 +326,25 @@ onMounted(async () => {
         throw Error('研究版入口使用独立归档身份');
       const result = await loadResearchTwin({
         signal: tx.signal,
-        scenarioSeconds: researchSeconds.value,
       });
       if (!tx.current()) return;
       sceneId.value = result.identity.scenario_id;
       version.value = result.identity.scenario_version;
       runId.value = result.identity.run_id;
-      snapshotFrame.value = result.snapshotFrame;
-      frameIndex.value = result.snapshotFrame?.nativeIndex ?? result.initialFrameIndex;
       mode.value = result.spatial.surface ? 'combined' : 'subsurface';
       run.value = result;
+      if (result.snapshotFrame && result.spatial.surface) {
+        playback = replayClock({
+          identity: result.identity,
+          initial: result.snapshotFrame,
+          horizon: horizon.value,
+          boundaries: [...new Set(events.value.map((row) => row.seconds))],
+          load: (seconds, signal) => loadResearchSnapshot(result, seconds, { signal }),
+          update: (state) => {
+            replay.value = state;
+          },
+        });
+      }
       loadMilliseconds.value = result.loadMilliseconds;
       return;
     }
@@ -333,7 +374,7 @@ onMounted(async () => {
 });
 onUnmounted(() => {
   requests.cancel();
-  snapshots.cancel();
+  playback?.dispose();
 });
 
 function back() {
@@ -346,18 +387,7 @@ function back() {
     <header class="twin-header">
       <strong>Borden100K <span>综合三维</span></strong>
       <template v-if="researchMode">
-        <span>Borden v8 · research-v2 · eval-0000</span>
-        <label v-if="run?.business.length"
-          >静态回放快照
-          <select
-            aria-label="研究归档回放时刻"
-            :value="researchSeconds"
-            @change="setResearchTime(Number($event.target.value))"
-          >
-            <option :value="690">690 s</option>
-            <option :value="1380">1380 s</option>
-          </select>
-        </label>
+        <span>Borden v8 · research-v2 · {{ run?.identity.evaluation_id ?? '归档回放' }}</span>
       </template>
       <template v-else>
         <label
@@ -407,9 +437,6 @@ function back() {
     <template v-else>
       <p v-if="researchMode && !run.spatial.surface" class="twin-status" role="status">
         v8 地上地下组合暂不可用。{{ run.mapping.reason }}
-      </p>
-      <p v-if="researchMode && (snapshotBusy || snapshotError)" class="twin-status" role="status">
-        {{ snapshotBusy ? '正在读取归档静态快照…' : snapshotError }}
       </p>
       <div class="twin-tools">
         <div class="twin-modes" role="group" aria-label="综合观察模式">
@@ -473,7 +500,11 @@ function back() {
             :contours-visible="contoursVisible"
             :ground-asset="activeAsset?.asset_id ?? null"
             :related-edge="relatedEdge"
-            :snapshot-vehicles="snapshotVehicles"
+            :replay-frame="snapshotFrame"
+            :business="run.business"
+            :routes="routes"
+            :selected-vehicle="selectedVehicle"
+            :task-states="taskStates"
             :threshold="threshold"
             :filter-threshold="filterThreshold"
             :selected="selected"
@@ -499,6 +530,12 @@ function back() {
             >
               {{ assetCount.road }} 个路面段 · {{ assetCount.wellhead }} 个井口 ·
               {{ assetCount.task }} 个作业点
+            </span>
+          </div>
+          <div v-if="stageTask" class="twin-status-card" aria-label="当前协同状态">
+            <strong>{{ stageTask.assignment.well_id }} · {{ stageTask.task }}</strong>
+            <span :class="{ 'pump-active': stageTask.active }">
+              {{ stageTask.device }} · {{ format(stageTask.rate) }} m³/day
             </span>
           </div>
           <div
@@ -736,9 +773,46 @@ function back() {
             </dl>
             <p v-if="linkedSurface.length" class="twin-note">井位—计算单元示意连接</p>
           </section>
-          <section v-if="researchMode && run.business.length" aria-label="研究方案业务对象">
+          <section v-if="taskStates.length" aria-label="研究方案业务对象">
             <h2>归档任务与车辆</h2>
-            <dl v-for="{ assignment, event } in run.business" :key="assignment.task_id">
+            <dl
+              v-for="{
+                assignment,
+                event,
+                phase,
+                task,
+                device,
+                active,
+                rate,
+                vehicleState,
+                deployed,
+              } in taskStates"
+              :key="assignment.task_id"
+              class="replay-task"
+              :class="{ 'task-selected': selected === assignment.cell_id }"
+              :data-task="assignment.task_id"
+              :data-well="assignment.well_id"
+              :data-cell="assignment.cell_id"
+              :data-phase="phase"
+              :data-pump-active="active"
+              :data-control-rate="rate"
+              :data-device-deployed="deployed"
+              :data-vehicle-state="vehicleState"
+            >
+              <dt>任务</dt>
+              <dd>{{ task }} · {{ phase }}</dd>
+              <dt>车辆</dt>
+              <dd>{{ vehicleState }}</dd>
+              <dt>设备示意</dt>
+              <dd>{{ device }}</dd>
+              <dt>有效控制流量</dt>
+              <dd :class="{ 'pump-active': active }">{{ format(rate) }} m³/day</dd>
+              <dt>方案流量</dt>
+              <dd>{{ format(event.extraction_rate_m3_day) }} m³/day</dd>
+              <dt>启停与持续</dt>
+              <dd>
+                {{ event.pump_start_s }}–{{ event.pump_stop_s }} s · {{ event.pump_duration_s }} s
+              </dd>
               <dt>task_id</dt>
               <dd>{{ assignment.task_id }}</dd>
               <dt>vehicle_id</dt>
@@ -752,18 +826,50 @@ function back() {
                 到达 {{ event.vehicle_arrival_s }} s · 安装 {{ event.install_complete_s }} s · 抽水
                 {{ event.pump_start_s }}–{{ event.pump_stop_s }} s
               </dd>
-              <dt>抽水流量</dt>
-              <dd>{{ event.extraction_rate_m3_day }} m³/day</dd>
-              <dt>回放阶段</dt>
-              <dd>{{ snapshotFrame?.phases.get(event.task_id)?.phase ?? '暂无快照' }}</dd>
-              <dt>SUMO 回放 UTM XY</dt>
-              <dd>
-                {{
-                  snapshotVehicles
-                    .find((row) => row.vehicle_id === event.vehicle_id)
-                    ?.position_m.map(format)
-                    .join(', ') ?? '当前归档帧未列出该车'
-                }}
+              <dt>聚焦</dt>
+              <dd class="task-focus">
+                <button
+                  type="button"
+                  :disabled="!surfaceVisible || mode === 'subsurface'"
+                  @click="focusTask(assignment)"
+                >
+                  作业点
+                </button>
+                <button type="button" @click="focusTask(assignment, true)">抽水井</button>
+              </dd>
+            </dl>
+            <label><input v-model="routes" type="checkbox" /> 路径与轨迹</label>
+            <p v-if="routes" class="twin-note">
+              <span class="planned-key">蓝色虚线</span> 方案路线 ·
+              <span class="trail-key">金色点</span> 本帧实际 SUMO 采样
+            </p>
+            <dl
+              v-for="row in snapshotVehicles"
+              :key="row.vehicle_id"
+              aria-label="实际车辆样本"
+              :data-vehicle-id="row.vehicle_id"
+              :data-position="JSON.stringify(row.position_m)"
+              :data-sample-seconds="row.sample_time_s"
+              :data-local="inLocalRange(row.position_m, run.spatial.surface?.bounds)"
+            >
+              <dt>车辆采样</dt>
+              <dd>{{ row.sample_time_s }} s · {{ snapshotFrame.vehicleSampling }}</dd>
+              <dt>SUMO 原坐标</dt>
+              <dd>{{ row.sumoPosition.map(format).join(', ') }} m</dd>
+              <dt>UTM 17N</dt>
+              <dd>{{ row.position_m.map(format).join(', ') }} m</dd>
+              <dt>位置范围</dt>
+              <dd v-if="!inLocalRange(row.position_m, run.spatial.surface?.bounds)">
+                位于局部场景范围外
+              </dd>
+              <dd v-else>
+                <button
+                  type="button"
+                  :disabled="mode === 'subsurface' || !surfaceVisible"
+                  @click="focusVehicle(row)"
+                >
+                  聚焦车辆
+                </button>
               </dd>
             </dl>
           </section>
@@ -827,10 +933,27 @@ function back() {
                 <dd>{{ format(loadMilliseconds) }} ms</dd>
               </dl>
               <pre v-if="renderMetrics">{{ JSON.stringify(renderMetrics, null, 2) }}</pre>
+              <pre v-if="replay" aria-label="回放调度计数">{{
+                JSON.stringify(replay.metrics, null, 2)
+              }}</pre>
             </details>
           </section>
         </aside>
       </div>
+      <ReplayTimeline
+        v-if="replay"
+        :state="replay"
+        :native-times="nativeTimes"
+        :events="events"
+        :horizon="horizon"
+        :deployment-end="deploymentEnd"
+        :tasks="run.business"
+        @seek="playback.seek"
+        @play="playback.play"
+        @pause="playback.pause"
+        @speed="playback.setSpeed"
+        @window="playback.setWindow"
+      />
       <footer
         class="twin-time"
         aria-label="综合原生模型时间"
@@ -843,11 +966,13 @@ function back() {
         :data-requested-seconds="researchMode ? researchSeconds : undefined"
         :data-accepted-seconds="snapshotFrame?.acceptedSeconds"
         :data-sample-seconds="snapshotFrame?.sampleSeconds"
+        :data-sampling-lag="snapshotFrame?.samplingLag"
       >
         <template v-if="researchMode && (snapshotFrame || run.business.length)">
           <span>请求 {{ researchSeconds }} s</span>
           <span>接受 {{ snapshotFrame?.acceptedSeconds ?? '—' }} s</span>
           <span>NPZ 采样 {{ snapshotFrame?.sampleSeconds ?? '—' }} s · #{{ frameIndex }}</span>
+          <span v-if="snapshotFrame">采样差 {{ format(snapshotFrame.samplingLag) }} s</span>
         </template>
         <template v-else>
           <button type="button" :disabled="frameIndex === 0" @click="goFrame(frameIndex - 1)">
@@ -898,6 +1023,25 @@ function back() {
   gap: 8px 14px;
   padding: 8px 16px;
   background: #132432;
+}
+.planned-key {
+  color: #83bbf4;
+}
+.trail-key {
+  color: #f9d08a;
+}
+.replay-task.task-selected {
+  border-left: 2px solid #81d6d3;
+  padding-left: 7px;
+}
+.pump-active {
+  color: #8aefb5;
+  font-weight: 650;
+}
+.task-focus {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 .twin-header strong {
   font-size: 15px;
@@ -972,6 +1116,7 @@ function back() {
   overflow: hidden;
 }
 .twin-context,
+.twin-status-card,
 .twin-legend {
   position: absolute;
   z-index: 1;
@@ -981,6 +1126,18 @@ function back() {
   background: #101f2de8;
   color: #bbd5e3;
   pointer-events: none;
+}
+.twin-status-card {
+  top: 12px;
+  right: 12px;
+}
+.twin-status-card strong,
+.twin-status-card span {
+  display: block;
+}
+.twin-status-card span {
+  font-size: 11px;
+  margin-top: 3px;
 }
 .twin-context {
   top: 12px;
