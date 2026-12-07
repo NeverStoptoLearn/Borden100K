@@ -62,7 +62,7 @@ function polygonize(nodes, threshold, triangles, seen) {
  * spans eight face-neighbouring active cell centres. Missing blocks are skipped
  * and no contour is closed by extrapolating to the exterior of the model.
  */
-export function buildIsosurface(geometry, values, threshold) {
+export function buildIsosurface(geometry, values, threshold, diagnostics) {
   if (!Number.isFinite(threshold) || threshold < 0)
     throw RangeError('浓度等值面阈值必须是非负有限数');
   const [nx, ny, nz] = geometry.shape;
@@ -77,14 +77,24 @@ export function buildIsosurface(geometry, values, threshold) {
 
   const triangles = [];
   const seen = new Set();
+  let validBlocks = 0,
+    domainMin = Infinity,
+    domainMax = -Infinity;
   const offsets = [0, 1, nx, nx + 1, plane, plane + 1, plane + nx, plane + nx + 1];
   for (let k = 0; k < nz - 1; k++) {
     for (let j = 0; j < ny - 1; j++) {
       for (let i = 0; i < nx - 1; i++) {
         const origin = (k * ny + j) * nx + i;
         const cube = offsets.map((offset) => grid[origin + offset]);
+        if (cube.some((cell) => !cell)) continue;
+        if (diagnostics) {
+          validBlocks++;
+          for (const { value } of cube) {
+            domainMin = Math.min(domainMin, value);
+            domainMax = Math.max(domainMax, value);
+          }
+        }
         if (
-          cube.some((cell) => !cell) ||
           !cube.some((cell) => cell.value > threshold) ||
           !cube.some((cell) => cell.value <= threshold)
         )
@@ -100,5 +110,11 @@ export function buildIsosurface(geometry, values, threshold) {
       }
     }
   }
+  if (diagnostics)
+    Object.assign(diagnostics, {
+      validBlocks,
+      domainMin: validBlocks ? domainMin : null,
+      domainMax: validBlocks ? domainMax : null,
+    });
   return new Float32Array(triangles);
 }

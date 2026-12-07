@@ -254,15 +254,25 @@ async function examineSynthetic(page, run, data, outputDir) {
     await controls.selectOption({ index: changedFrame });
   }
 
-  for (const index of [0, changedFrame, 0, changedFrame]) await controls.selectOption({ index });
+  const settledMetrics = async () => {
+    await page.evaluate(
+      () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+    );
+    return viewportMetrics(page);
+  };
+  const populated = await settledMetrics();
+  for (const index of [0, changedFrame, 0, changedFrame]) {
+    await controls.selectOption({ index });
+    await settledMetrics();
+  }
   assert.ok(
     await page
       .getByLabel('Borden3D 局部科学画布', { exact: true })
       .evaluate((el, original) => el === original, originalCanvas),
   );
   await originalCanvas.dispose();
-  const afterFrames = await viewportMetrics(page);
-  assert.equal(afterFrames.geometries, before.geometries);
+  const afterFrames = await settledMetrics();
+  assert.equal(afterFrames.geometries, populated.geometries);
   const contours = page.getByRole('checkbox', { name: '等值面', exact: true });
   if (!(await contours.isChecked())) await contours.check();
   const threshold = page.getByRole('spinbutton', { name: '浓度阈值', exact: true });
@@ -340,7 +350,10 @@ export async function exerciseHydro3D(page, options) {
   await page.getByRole('link', { name: '三维科学剖切', exact: true }).click();
   const referenceScienceMs = await chooseRun(page, REFERENCE, reference.status.run_id);
   assert.equal(await page.getByRole('button', { name: 'well-1', exact: true }).count(), 0);
-  assert.equal(await page.locator('canvas').count(), 1);
+  assert.equal(
+    await page.getByRole('img', { name: 'Borden3D 局部科学画布', exact: true }).count(),
+    1,
+  );
   assert.equal(await page.locator('#spatiotemporal-deck-canvas').count(), 0);
   await frames(page).selectOption({ index: 0 });
   await inspectCell(page, referenceData.native, referenceData.native.cell_ids[0], 0);

@@ -4,219 +4,357 @@ import * as T from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { createHydroTransform } from './geometry';
 import { buildIsosurface } from './isosurface';
+import { aquiferSurfaces, cellEdges, contourMesh } from './renderMeshes';
+import { fitHydroCamera } from './camera';
+import { cellVisible } from './displayScale';
 
 const props = defineProps({
   geometry: { type: Object, required: true },
   values: { type: Array, required: true },
-  colorMax: { type: Number, required: true },
+  display: { type: Object, required: true },
+  fieldMode: { type: String, required: true },
+  filterThreshold: { type: Number, required: true },
   boundaryVisible: Boolean,
+  outlineVisible: Boolean,
+  topVisible: Boolean,
+  sideVisible: Boolean,
+  bottomVisible: Boolean,
+  shellOpacity: { type: Number, required: true },
   gridVisible: Boolean,
-  colorVisible: Boolean,
   isoVisible: Boolean,
-  threshold: { type: Number, default: 1 },
+  threshold: { type: Number, required: true },
   clip: Boolean,
-  clipY: { type: Number, default: 0 },
-  verticalScale: { type: Number, default: 1 },
+  clipY: { type: Number, required: true },
+  verticalScale: { type: Number, required: true },
   selected: { type: Number, default: null },
   well: { type: Object, default: null },
   wellVisible: Boolean,
+  rulerVisible: Boolean,
 });
-const emit = defineEmits(['cell', 'failure']);
+const emit = defineEmits(['cell', 'failure', 'contour', 'region']);
 const host = ref(null),
+  compass = ref(null),
+  wellLabel = ref(null),
+  rulerLabel = ref(null),
   triangles = ref(0);
 const plane = new T.Plane(new T.Vector3(0, 0, 1), 0);
 const planes = [plane],
   unclipped = [];
-let renderer, scene, camera, controls, resize;
-let model, colored, grid, outline, boundary, iso, wellMarker, originY;
-let start, viewTransform, modelBounds;
-const indices = new Map();
-const ray = new T.Raycaster();
-const pointer = new T.Vector2();
-const marker = new T.Object3D();
-const viridis = ['#440154', '#3b528b', '#21918c', '#5ec962', '#fde725'].map(
-  (value) => new T.Color(value),
-);
-const tempColor = new T.Color();
+const pointer = new T.Vector2(),
+  ray = new T.Raycaster();
+const marker = new T.Object3D(),
+  tint = new T.Color();
+const rgb = [0, 0, 0];
+function displayColor(value) {
+  props.display.rgb(value, rgb);
+  return tint.setRGB(rgb[0], rgb[1], rgb[2], T.SRGBColorSpace);
+}
+const contourBounds = new T.Box3();
+const clipped = [];
+let renderer, scene, camera, controls, resize, model, transform, localBounds;
+let shell,
+  edges,
+  grid,
+  rawField,
+  filteredField,
+  outline,
+  iso,
+  wellMarker,
+  ruler,
+  rulerMid,
+  cutGuide;
+let layoutWidth = 0,
+  layoutHeight = 0,
+  originY = 0,
+  pointerStart,
+  pendingDraw = 0;
+let regionIds = [],
+  view = 'iso',
+  focusTarget = 'domain',
+  contourFrame,
+  contourThreshold;
+const regionBounds = new T.Box3();
 
-function draw() {
-  if (!renderer || !scene || !camera) return;
-  const startTime = performance.now();
-  renderer.render(scene, camera);
-  if (host.value) {
-    host.value.dataset.frameMs = (performance.now() - startTime).toFixed(3);
-    host.value.dataset.buffers = String(renderer.info.memory.geometries);
-  }
+function group(parent, name) {
+  const layer = new T.Group();
+  layer.name = name;
+  parent.add(layer);
+  return layer;
 }
 
-// Clip triangulated pieces by X before mapping them onto each affine bed strip.
-function xclip(polygon, x, greater) {
-  const inside = (p) => (greater ? p[0] >= x : p[0] <= x);
-  return polygon.flatMap((a, i) => {
-    const b = polygon[(i + 1) % polygon.length];
-    const result = inside(a) ? [a] : [];
-    if (inside(a) !== inside(b)) {
-      result.push([x, a[1] + ((b[1] - a[1]) * (x - a[0])) / (b[0] - a[0])]);
-    }
-    return result;
-  });
-}
-
-function shellGeometry(source) {
-  const points = source.boundary;
-  const low = Math.min(...points.map((p) => p[0]));
-  const high = Math.max(...points.map((p) => p[0]));
-  const knots = [low, ...source.bedKnots.filter((x) => low < x && x < high), high];
-  const faces = T.ShapeUtils.triangulateShape(
-    points.map(([x, y]) => new T.Vector2(x, y)),
-    [],
-  );
-  const result = [];
-  const top = (p) => viewTransform.toRender([...p, source.top]);
-  const bed = (p) => viewTransform.toRender([...p, source.bed(p[0])]);
-  for (const face of faces) {
-    const polygon = face.map((i) => points[i]);
-    result.push(...polygon.flatMap(top));
-    for (let i = 1; i < knots.length; i++) {
-      const strip = xclip(xclip(polygon, knots[i - 1], true), knots[i], false);
-      for (let j = 1; j + 1 < strip.length; j++)
-        result.push(...[strip[0], strip[j + 1], strip[j]].flatMap(bed));
-    }
-  }
-  for (const [i, a] of points.entries()) {
-    const b = points[(i + 1) % points.length];
-    const breaks = knots.filter((x) => x > Math.min(a[0], b[0]) && x < Math.max(a[0], b[0]));
-    if (a[0] > b[0]) breaks.reverse();
-    const edge = [
-      a,
-      ...breaks.map((x) => [x, a[1] + ((b[1] - a[1]) * (x - a[0])) / (b[0] - a[0])]),
-      b,
-    ];
-    for (let k = 1; k < edge.length; k++) {
-      const [p, q] = [edge[k - 1], edge[k]];
-      result.push(...top(p), ...bed(p), ...bed(q), ...top(p), ...bed(q), ...top(q));
-    }
-  }
-  return new T.BufferGeometry().setAttribute('position', new T.Float32BufferAttribute(result, 3));
-}
-
-function cellMatrix(cell) {
+function renderPosition(cell) {
   const [x0, y0, z0, x1, y1, z1] = cell.bounds;
-  marker.position.fromArray(viewTransform.toRender(cell.center));
+  marker.position.fromArray(transform.toRender(cell.center));
   marker.scale.set(x1 - x0, z1 - z0, y1 - y0);
   marker.updateMatrix();
 }
 
-function updateColors() {
-  if (!colored) return;
-  for (const [index, cell] of props.geometry.cells.entries()) {
-    const value = Math.max(0, Math.min(1, props.values[cell.arrayIndex] / props.colorMax)) * 4;
-    const i = Math.min(3, Math.floor(value));
-    colored.setColorAt(index, tempColor.copy(viridis[i]).lerp(viridis[i + 1], value - i));
+function project(node, position, active) {
+  if (!node) return;
+  const projected = position.clone().project(camera);
+  node.hidden =
+    !active ||
+    Math.abs(projected.x) >= 1 ||
+    Math.abs(projected.y) >= 1 ||
+    Math.abs(projected.z) >= 1;
+  if (!node.hidden) {
+    node.style.left = ((projected.x + 1) * layoutWidth) / 2 + 'px';
+    node.style.top = ((1 - projected.y) * layoutHeight) / 2 + 'px';
   }
-  colored.instanceColor.needsUpdate = true;
-  draw();
 }
 
-function updateIso() {
-  if (!iso) return;
-  const startTime = performance.now();
-  iso.visible = props.isoVisible;
-  const positions = props.isoVisible
-    ? buildIsosurface(props.geometry, props.values, props.threshold)
-    : new Float32Array();
-  for (let i = 0; i < positions.length; i += 3) {
-    const point = viewTransform.toRender([positions[i], positions[i + 1], positions[i + 2]]);
-    positions.set(point, i);
+function drawCompass() {
+  const g = compass.value?.getContext('2d');
+  if (!g) return;
+  g.clearRect(0, 0, 100, 90);
+  g.font = 'bold 12px system-ui';
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  const rotation = camera.quaternion.clone().invert();
+  const axes = [
+    [new T.Vector3(1, 0, 0), 'X', '#ff967a'],
+    [new T.Vector3(0, 0, -1), 'Y', '#9ce0ab'],
+    [new T.Vector3(0, 1, 0), 'Z', '#94c1ff'],
+  ]
+    .map(([axis, axisLabel, color]) => [axis.applyQuaternion(rotation), axisLabel, color])
+    .sort(([a], [b]) => a.z - b.z);
+  for (const [axis, axisLabel, color] of axes) {
+    const x = 50 + axis.x * 27,
+      y = 45 - axis.y * 27;
+    const projectedLength = Math.hypot(axis.x, axis.y);
+    g.beginPath();
+    g.strokeStyle = color;
+    g.lineWidth = 2;
+    g.moveTo(50, 45);
+    g.lineTo(x, y);
+    g.stroke();
+    g.fillStyle = color;
+    if (projectedLength < 0.15) {
+      g.beginPath();
+      g.arc(50, 45, 3, 0, Math.PI * 2);
+      g.fill();
+      g.fillText(axisLabel, 61, 54);
+    } else {
+      g.fillText(axisLabel, x + axis.x * 9, y - axis.y * 9);
+    }
   }
-  const next = new T.BufferGeometry().setAttribute(
-    'position',
-    new T.Float32BufferAttribute(positions, 3),
-  );
-  next.computeVertexNormals();
-  iso.geometry.dispose();
-  iso.geometry = next;
-  triangles.value = positions.length / 9;
-  host.value.dataset.isoMs = (performance.now() - startTime).toFixed(3);
-  draw();
 }
 
-function updateDisplay() {
+function draw() {
+  pendingDraw = 0;
+  if (!renderer || !layoutWidth || !layoutHeight) return;
+  if (wellMarker?.visible) {
+    // Keep the point symbol legible at any zoom; physical coordinates stay at its center.
+    const p = model.localToWorld(wellMarker.position.clone());
+    const radius =
+      (camera.position.distanceTo(p) * Math.tan(T.MathUtils.degToRad(camera.fov / 2)) * 13) /
+      layoutHeight;
+    wellMarker.scale.set(radius, radius / model.scale.y, radius);
+  }
+  const started = performance.now();
+  renderer.render(scene, camera);
+  host.value.dataset.frameMs = (performance.now() - started).toFixed(3);
+  host.value.dataset.buffers = String(renderer.info.memory.geometries);
+  host.value.dataset.drawCalls = String(renderer.info.render.calls);
+  if (wellMarker)
+    project(wellLabel.value, wellMarker.getWorldPosition(new T.Vector3()), wellMarker.visible);
+  project(rulerLabel.value, model.localToWorld(rulerMid.clone()), ruler.visible);
+  drawCompass();
+}
+
+function redraw() {
+  if (renderer && !pendingDraw) pendingDraw = requestAnimationFrame(draw);
+}
+
+function writeRawColors() {
+  if (!rawField.visible) return;
+  for (const [index, cell] of props.geometry.cells.entries())
+    rawField.setColorAt(index, displayColor(props.values[cell.arrayIndex]));
+  rawField.instanceColor.needsUpdate = true;
+}
+
+function updateRegion() {
+  regionIds = [];
+  regionBounds.makeEmpty();
+  let count = 0;
+  for (const cell of props.geometry.cells) {
+    const value = props.values[cell.arrayIndex];
+    if (!cellVisible(value, props.filterThreshold)) continue;
+    regionIds.push(cell.id);
+    renderPosition(cell);
+    const half = marker.scale.clone().multiplyScalar(0.5);
+    regionBounds.expandByPoint(marker.position.clone().sub(half));
+    regionBounds.expandByPoint(marker.position.clone().add(half));
+    if (filteredField.visible) {
+      filteredField.setMatrixAt(count, marker.matrix);
+      filteredField.setColorAt(count, displayColor(value));
+      count++;
+    }
+  }
+  filteredField.count = count;
+  filteredField.instanceMatrix.needsUpdate = true;
+  if (filteredField.instanceColor) filteredField.instanceColor.needsUpdate = true;
+  if (count) filteredField.computeBoundingSphere();
+  host.value.dataset.regionCells = regionIds.length;
+  emit('region', regionIds.length);
+}
+
+function updateField() {
   if (!model) return;
-  plane.constant = props.clipY - originY;
-  const active = props.clip ? planes : unclipped;
-  model.traverse((obj) => {
-    if (!obj.material || obj.material.clippingPlanes === active) return;
-    obj.material.clippingPlanes = active;
-    obj.material.needsUpdate = true;
-  });
-  if (model.scale.y !== props.verticalScale) {
-    model.scale.y = props.verticalScale;
-    model.updateMatrixWorld(true);
-    modelBounds = new T.Box3().setFromObject(colored);
-    fit();
-  }
-  updateWell();
-  draw();
+  rawField.visible = props.fieldMode === 'raw';
+  filteredField.visible = props.fieldMode === 'filtered';
+  rawField.material.opacity = props.isoVisible ? 0.25 : 0.88;
+  rawField.material.depthWrite = !props.isoVisible;
+  writeRawColors();
+  updateRegion();
+  redraw();
 }
 
-function updateWell() {
-  if (!wellMarker) return;
-  const { well, selected, wellVisible, clip, clipY } = props;
-  wellMarker.visible = Boolean(well && wellVisible && (!clip || well.local[1] <= clipY));
-  if (well) {
-    wellMarker.position.fromArray(viewTransform.toRender(well.local));
-    wellMarker.material.color.set(well.cellId === selected ? '#fff0b0' : '#55e9ed');
+function updateContour() {
+  if (!iso) return;
+  iso.visible = props.isoVisible;
+  if (iso.visible && (props.values !== contourFrame || props.threshold !== contourThreshold)) {
+    const started = performance.now();
+    const diagnostics = {};
+    const positions = buildIsosurface(props.geometry, props.values, props.threshold, diagnostics);
+    const surface = contourMesh(positions, transform);
+    iso.geometry.dispose();
+    iso.geometry = surface;
+    contourBounds.copy(surface.boundingBox);
+    contourFrame = props.values;
+    contourThreshold = props.threshold;
+    triangles.value = surface.index.count / 3;
+    const milliseconds = performance.now() - started;
+    host.value.dataset.isoMs = milliseconds.toFixed(3);
+    emit('contour', {
+      ...diagnostics,
+      threshold: props.threshold,
+      triangles: triangles.value,
+      vertices: surface.attributes.position.count,
+      milliseconds,
+    });
   }
+  redraw();
 }
 
 function updateLayers() {
   if (!model) return;
-  boundary.visible = props.boundaryVisible;
-  colored.visible = props.colorVisible;
+  const { roof, floor, sides } = shell;
+  roof.visible = props.boundaryVisible && props.topVisible;
+  floor.visible = props.boundaryVisible && props.bottomVisible;
+  sides.visible = props.boundaryVisible && props.sideVisible;
+  roof.material.opacity = props.shellOpacity * 0.52;
+  floor.material.opacity = props.shellOpacity;
+  sides.material.opacity = props.shellOpacity * 0.83;
+  edges.visible = props.outlineVisible;
   grid.visible = props.gridVisible;
-  const cell = indices.get(props.selected);
-  outline.visible = Boolean(cell);
+  ruler.visible = props.rulerVisible;
+  const cell = props.geometry.cellsById.get(props.selected);
+  outline.visible = Boolean(cell && (!props.clip || cell.bounds[1] <= props.clipY));
   if (cell) {
-    cellMatrix(cell);
+    renderPosition(cell);
     outline.position.copy(marker.position);
-    outline.scale.copy(marker.scale).multiplyScalar(1.007);
+    outline.scale.copy(marker.scale).multiplyScalar(1.01);
   }
-  updateWell();
-  draw();
+  if (wellMarker) {
+    wellMarker.visible = props.wellVisible && (!props.clip || props.well.local[1] <= props.clipY);
+    wellMarker.material.color.set(props.well.cellId === props.selected ? '#ffe29a' : '#92f2e9');
+  }
+  redraw();
+}
+
+function updateClip() {
+  if (!model) return;
+  plane.constant = props.clipY - originY;
+  for (const material of clipped) {
+    const active = props.clip ? planes : unclipped;
+    if (material.clippingPlanes !== active) {
+      material.clippingPlanes = active;
+      material.needsUpdate = true;
+    }
+  }
+  cutGuide.visible = props.clip;
+  cutGuide.position.z = originY - props.clipY;
+  updateLayers();
+}
+
+function targetBounds(target) {
+  let box = localBounds;
+  if (target === 'region')
+    box = props.isoVisible && !contourBounds.isEmpty() ? contourBounds : regionBounds;
+  if (target === 'cell') {
+    const cell = props.geometry.cellsById.get(props.selected);
+    if (cell) {
+      renderPosition(cell);
+      const half = marker.scale.clone().multiplyScalar(0.5);
+      box = new T.Box3(marker.position.clone().sub(half), marker.position.clone().add(half));
+    }
+  }
+  if (box.isEmpty()) return null;
+  const visible = box.clone().applyMatrix4(model.matrixWorld);
+  if (props.clip) visible.min.z = Math.max(visible.min.z, originY - props.clipY);
+  return visible.isEmpty() ? null : visible;
+}
+
+function setupControls(up) {
+  if (controls && camera.up.equals(up)) return;
+  controls?.removeEventListener('change', redraw);
+  controls?.dispose();
+  camera.up.copy(up);
+  controls = new OrbitControls(camera, renderer.domElement);
+  controls.addEventListener('change', redraw);
+}
+
+function fit(nextTarget = focusTarget, nextView = view, preserve = false) {
+  if (!camera || !layoutWidth) return;
+  let bounds = targetBounds(nextTarget);
+  if (!bounds) {
+    nextTarget = 'domain';
+    bounds = targetBounds(nextTarget);
+  }
+  if (!bounds) return;
+  const direction = preserve && controls ? camera.position.clone().sub(controls.target) : undefined;
+  const pose = fitHydroCamera(bounds, {
+    fov: camera.fov,
+    aspect: camera.aspect,
+    view: nextView,
+    direction,
+    up: preserve && controls ? camera.up : undefined,
+    padding: 1.12,
+  });
+  setupControls(pose.up);
+  controls.target.copy(pose.target);
+  camera.position.copy(pose.position);
+  camera.near = pose.near;
+  // Other enabled layers can extend well beyond a selection focus.
+  camera.far = Math.max(pose.far, localBounds.getSize(new T.Vector3()).length() * 8);
+  camera.updateProjectionMatrix();
+  controls.update();
+  const { minX, maxX, minY, maxY } = pose.projectedBounds;
+  host.value.dataset.fitWidth = ((maxX - minX) / 2).toFixed(3);
+  host.value.dataset.fitHeight = ((maxY - minY) / 2).toFixed(3);
+  host.value.dataset.focus = nextTarget;
+  host.value.dataset.view = nextView;
+  view = nextView;
+  focusTarget = nextTarget;
+  redraw();
 }
 
 function size() {
-  if (!host.value || !renderer) return;
+  if (!renderer) return;
   const { width, height } = host.value.getBoundingClientRect();
-  if (!width || !height) return;
+  if (!width || !height || (width === layoutWidth && height === layoutHeight)) return;
+  layoutWidth = width;
+  layoutHeight = height;
   renderer.setSize(width, height, false);
   camera.aspect = width / height;
   camera.updateProjectionMatrix();
-  draw();
+  fit(focusTarget, view, true);
 }
 
-function fit() {
-  if (!modelBounds || !camera || !controls) return;
-  const center = modelBounds.getCenter(new T.Vector3());
-  const radius = modelBounds.getSize(new T.Vector3()).length() / 2;
-  const distance =
-    (radius * 1.25) /
-    Math.sin(
-      Math.atan(Math.tan(T.MathUtils.degToRad(camera.fov / 2)) * Math.min(1, camera.aspect)),
-    );
-  controls.target.copy(center);
-  camera.position
-    .copy(center)
-    .add(new T.Vector3(0.8, 0.58, 1).normalize().multiplyScalar(distance));
-  controls.update();
-  draw();
-}
-
-function down(event) {
-  start = [event.clientX, event.clientY];
-}
 function pick(event) {
+  const start = pointerStart;
+  pointerStart = null;
   if (
     !start ||
     event.button !== 0 ||
@@ -226,176 +364,289 @@ function pick(event) {
   const { left, top, width, height } = renderer.domElement.getBoundingClientRect();
   pointer.set(((event.clientX - left) / width) * 2 - 1, 1 - ((event.clientY - top) / height) * 2);
   ray.setFromCamera(pointer, camera);
-  if (
-    wellMarker?.visible &&
-    ray
-      .intersectObject(wellMarker, false)
-      .some((item) => !props.clip || plane.distanceToPoint(item.point) >= -1e-7)
-  ) {
+  const inCut = (hit) => !props.clip || plane.distanceToPoint(hit.point) >= -1e-7;
+  if (wellMarker?.visible && ray.intersectObject(wellMarker, false).some(inCut)) {
     emit('cell', props.well.cellId);
     return;
   }
-  const hit = ray
-    .intersectObjects(
-      [colored, grid].filter((obj) => obj.visible),
-      false,
-    )
-    .find((item) => !props.clip || plane.distanceToPoint(item.point) >= -1e-7);
-  if (hit?.instanceId !== undefined) emit('cell', props.geometry.cells[hit.instanceId].id);
+  const field =
+    props.gridVisible || rawField.visible ? rawField : filteredField.visible ? filteredField : null;
+  if (!field) return;
+  const hit = ray.intersectObject(field, false).find(inCut);
+  if (hit?.instanceId !== undefined)
+    emit(
+      'cell',
+      field === rawField ? props.geometry.cells[hit.instanceId].id : regionIds[hit.instanceId],
+    );
+}
+
+function beginPick(event) {
+  pointerStart = [event.clientX, event.clientY];
+}
+
+function createLayers(source) {
+  const boundary = group(model, 'AquiferBoundary');
+  const surface = aquiferSurfaces(source, transform);
+  const mesh = (geometry, color, name) => {
+    const object = new T.Mesh(
+      geometry,
+      new T.MeshBasicMaterial({
+        color,
+        side: T.DoubleSide,
+        transparent: true,
+        depthWrite: false,
+        forceSinglePass: true,
+      }),
+    );
+    object.name = name;
+    object.renderOrder = 6;
+    boundary.add(object);
+    return object;
+  };
+  shell = {
+    roof: mesh(surface.roof, '#99babe', 'TopSurface'),
+    floor: mesh(surface.floor, '#77979f', 'BottomSurface'),
+    sides: mesh(surface.sides, '#9db4b8', 'SideSurface'),
+  };
+  edges = new T.LineSegments(
+    surface.edges,
+    new T.LineBasicMaterial({
+      color: '#94b8c5',
+      transparent: true,
+      opacity: 0.68,
+      depthWrite: false,
+    }),
+  );
+  edges.name = 'BoundaryOutline';
+  edges.renderOrder = 8;
+  boundary.add(edges);
+
+  const box = new T.BoxGeometry(1, 1, 1);
+  const gridLayer = group(model, 'ComputationalGrid');
+  grid = new T.LineSegments(
+    cellEdges(source.cells, transform),
+    new T.LineBasicMaterial({
+      color: '#a0c2d1',
+      transparent: true,
+      opacity: 0.33,
+      depthWrite: false,
+    }),
+  );
+  grid.name = 'GridEdges';
+  grid.renderOrder = 9;
+  gridLayer.add(grid);
+
+  const fields = group(model, 'ConcentrationField');
+  const field = (name) => {
+    const object = new T.InstancedMesh(
+      box,
+      new T.MeshBasicMaterial({
+        side: T.DoubleSide,
+        transparent: true,
+        forceSinglePass: true,
+      }),
+      source.cells.length,
+    );
+    object.name = name;
+    object.renderOrder = 3;
+    fields.add(object);
+    return object;
+  };
+  rawField = field('RawCellColor');
+  filteredField = field('ThresholdedCells');
+  filteredField.material.opacity = 0.84;
+  for (const [i, cell] of source.cells.entries()) {
+    renderPosition(cell);
+    rawField.setMatrixAt(i, marker.matrix);
+  }
+  rawField.instanceMatrix.needsUpdate = true;
+  rawField.computeBoundingBox();
+  rawField.computeBoundingSphere();
+  localBounds = rawField.boundingBox.clone().union(new T.Box3().setFromObject(boundary));
+
+  iso = new T.Mesh(
+    new T.BufferGeometry(),
+    new T.MeshStandardMaterial({
+      color: '#eaa14e',
+      roughness: 0.66,
+      metalness: 0.03,
+      side: T.DoubleSide,
+    }),
+  );
+  iso.name = 'Isosurface';
+  model.add(iso);
+  const key = new T.DirectionalLight('#fff3dd', 2.5);
+  key.position.set(-900, 1300, 650);
+  scene.add(key, new T.HemisphereLight('#bfddf5', '#56301f', 1.15));
+
+  outline = new T.LineSegments(
+    new T.EdgesGeometry(box),
+    new T.LineBasicMaterial({
+      color: '#fff0ad',
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+    }),
+  );
+  outline.name = 'SelectedCell';
+  outline.renderOrder = 20;
+  model.add(outline);
+  const wells = group(model, 'WellMarkers');
+  if (props.well) {
+    wellMarker = new T.Mesh(
+      new T.SphereGeometry(1, 16, 12),
+      new T.MeshBasicMaterial({
+        transparent: true,
+        depthTest: false,
+        depthWrite: false,
+      }),
+    );
+    wellMarker.position.fromArray(transform.toRender(props.well.local));
+    wellMarker.renderOrder = 22;
+    wells.add(wellMarker);
+  }
+
+  for (const layer of [boundary, gridLayer, fields, iso, outline, wells])
+    layer.traverse((child) => {
+      if (child.material) clipped.push(child.material);
+    });
+
+  const { min, max } = localBounds;
+  const cutPoints = [
+    [min.x, min.y, 0],
+    [max.x, min.y, 0],
+    [max.x, max.y, 0],
+    [min.x, max.y, 0],
+  ];
+  cutGuide = new T.LineLoop(
+    new T.BufferGeometry().setFromPoints(cutPoints.map((p) => new T.Vector3(...p))),
+    new T.LineDashedMaterial({
+      color: '#61c9dd',
+      dashSize: 19,
+      gapSize: 11,
+      transparent: true,
+      opacity: 0.64,
+      depthWrite: false,
+    }),
+  );
+  cutGuide.computeLineDistances();
+  cutGuide.name = 'ClippingPlane';
+  cutGuide.renderOrder = 10;
+  model.add(cutGuide);
+
+  const annotations = group(model, 'ScientificAnnotations');
+  const exponent = 10 ** Math.floor(Math.log10((max.x - min.x) / 4));
+  const length = [5, 2, 1].find((factor) => factor * exponent <= (max.x - min.x) / 4) * exponent;
+  const [x, y, z] = [min.x, min.y, max.z];
+  const tick = length / 24;
+  rulerMid = new T.Vector3(x + length / 2, y, z);
+  ruler = new T.LineSegments(
+    new T.BufferGeometry().setFromPoints([
+      new T.Vector3(x, y, z),
+      new T.Vector3(x + length, y, z),
+      new T.Vector3(x, y, z - tick),
+      new T.Vector3(x, y, z + tick),
+      new T.Vector3(x + length, y, z - tick),
+      new T.Vector3(x + length, y, z + tick),
+    ]),
+    new T.LineBasicMaterial({ color: '#adcfdc', transparent: true, depthTest: false }),
+  );
+  ruler.renderOrder = 24;
+  rulerLabel.value.textContent = length + ' m · X';
+  annotations.add(ruler);
 }
 
 onMounted(() => {
   try {
-    const buildStarted = performance.now();
+    const started = performance.now();
     const source = props.geometry;
     const [midX, midY] = source.boundary.reduce(
       ([x, y], p) => [x + p[0] / source.boundary.length, y + p[1] / source.boundary.length],
       [0, 0],
     );
     originY = midY;
-    viewTransform = createHydroTransform([midX, midY, source.top], 1);
+    transform = createHydroTransform([midX, midY, source.top], 1);
     scene = new T.Scene();
-    scene.background = new T.Color('#111e29');
-    camera = new T.PerspectiveCamera(43, 1, 0.1, 100000);
+    scene.background = new T.Color('#0c1721');
+    camera = new T.PerspectiveCamera(40, 1, 0.1, 100000);
     renderer = new T.WebGLRenderer({ antialias: true });
     renderer.localClippingEnabled = true;
     renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
     renderer.domElement.setAttribute('aria-label', 'Borden3D 局部科学画布');
     renderer.domElement.setAttribute('role', 'img');
-    host.value.appendChild(renderer.domElement);
-    controls = new OrbitControls(camera, renderer.domElement);
-    controls.addEventListener('change', draw);
-    model = new T.Group();
-    scene.add(model);
-    const box = new T.BoxGeometry(1, 1, 1);
-    colored = new T.InstancedMesh(
-      box,
-      new T.MeshBasicMaterial({ transparent: true, opacity: 0.82 }),
-      source.cells.length,
-    );
-    grid = new T.InstancedMesh(
-      box,
-      new T.MeshBasicMaterial({
-        color: '#82b1c1',
-        wireframe: true,
-        transparent: true,
-        opacity: 0.35,
-        depthWrite: false,
-      }),
-      source.cells.length,
-    );
-    for (const [i, cell] of source.cells.entries()) {
-      indices.set(cell.id, cell);
-      cellMatrix(cell);
-      colored.setMatrixAt(i, marker.matrix);
-      grid.setMatrixAt(i, marker.matrix);
-    }
-    colored.instanceMatrix.needsUpdate = true;
-    grid.instanceMatrix.needsUpdate = true;
-    const shell = shellGeometry(source);
-    boundary = new T.Group();
-    boundary.add(
-      new T.Mesh(
-        shell,
-        new T.MeshBasicMaterial({
-          color: '#7397a1',
-          side: T.DoubleSide,
-          transparent: true,
-          opacity: 0.085,
-          depthWrite: false,
-        }),
-      ),
-    );
-    const edges = new T.LineSegments(
-      new T.EdgesGeometry(shell, 8),
-      new T.LineBasicMaterial({ color: '#638b93', transparent: true, opacity: 0.85 }),
-    );
-    boundary.add(edges);
-    outline = new T.LineSegments(
-      new T.EdgesGeometry(box),
-      new T.LineBasicMaterial({
-        color: '#fff4b8',
-        transparent: true,
-        depthTest: false,
-        depthWrite: false,
-      }),
-    );
-    outline.renderOrder = 20;
-    iso = new T.Mesh(
-      new T.BufferGeometry(),
-      new T.MeshBasicMaterial({
-        color: '#ffbc64',
-        side: T.DoubleSide,
-        transparent: true,
-        opacity: 0.82,
-        depthWrite: false,
-      }),
-    );
-    iso.renderOrder = 3;
-    model.add(boundary, colored, grid, iso, outline);
-    if (props.well) {
-      const radius = Math.min(source.dx, source.dy) * 0.13;
-      wellMarker = new T.Mesh(
-        new T.SphereGeometry(radius, 14, 10),
-        new T.MeshBasicMaterial({
-          color: '#55e9ed',
-          transparent: true,
-          depthTest: false,
-          depthWrite: false,
-        }),
-      );
-      wellMarker.renderOrder = 21;
-      model.add(wellMarker);
-    }
-    modelBounds = new T.Box3().setFromObject(colored);
-    const axes = new T.AxesHelper(Math.max(source.dx, source.dy) * 1.6);
-    axes.position.copy(modelBounds.min);
-    axes.rotation.x = -Math.PI / 2;
-    scene.add(axes);
-    renderer.domElement.addEventListener('pointerdown', down);
+    renderer.domElement.addEventListener('pointerdown', beginPick);
     renderer.domElement.addEventListener('pointerup', pick);
+    host.value.prepend(renderer.domElement);
+    model = group(scene, 'HydroScene');
+    createLayers(source);
+    model.scale.y = props.verticalScale;
+    model.updateMatrixWorld(true);
+    host.value.dataset.geometryMs = (performance.now() - started).toFixed(3);
+    updateField();
+    updateContour();
+    updateClip();
     resize = new ResizeObserver(size);
     resize.observe(host.value);
-    host.value.dataset.geometryMs = (performance.now() - buildStarted).toFixed(3);
-    updateColors();
-    updateLayers();
-    updateIso();
-    updateDisplay();
     size();
-    fit();
   } catch (cause) {
     emit('failure', cause.message);
   }
 });
-watch(() => [props.values, props.colorMax], updateColors);
-watch(() => [props.values, props.isoVisible, props.threshold], updateIso);
-watch(() => [props.clip, props.clipY, props.verticalScale], updateDisplay);
+watch(
+  () => [props.values, props.display, props.fieldMode, props.filterThreshold, props.isoVisible],
+  updateField,
+);
+watch(() => [props.values, props.isoVisible, props.threshold], updateContour);
+watch(() => [props.clip, props.clipY], updateClip);
+watch(
+  () => props.clip,
+  () => fit(focusTarget, view, true),
+);
+watch(
+  () => props.verticalScale,
+  (scale) => {
+    if (!model) return;
+    model.scale.y = scale;
+    model.updateMatrixWorld(true);
+    fit(focusTarget, view, true);
+  },
+);
 watch(
   () => [
-    props.selected,
     props.boundaryVisible,
+    props.outlineVisible,
+    props.topVisible,
+    props.bottomVisible,
+    props.sideVisible,
+    props.shellOpacity,
     props.gridVisible,
-    props.colorVisible,
     props.wellVisible,
+    props.rulerVisible,
+    props.selected,
   ],
   updateLayers,
 );
+defineExpose({
+  focus: (target) => fit(target, view, true),
+  orient: (orientation) => fit(focusTarget, orientation),
+  reset: () => fit('domain', 'iso'),
+});
 onUnmounted(() => {
+  if (pendingDraw) cancelAnimationFrame(pendingDraw);
   resize?.disconnect();
-  controls?.removeEventListener('change', draw);
+  controls?.removeEventListener('change', redraw);
   controls?.dispose();
-  renderer?.domElement.removeEventListener('pointerdown', down);
+  renderer?.domElement.removeEventListener('pointerdown', beginPick);
   renderer?.domElement.removeEventListener('pointerup', pick);
   const buffers = new Set(),
     materials = new Set();
-  scene?.traverse((obj) => {
-    if (obj.geometry) buffers.add(obj.geometry);
-    if (obj.material) materials.add(obj.material);
-    if (obj.isInstancedMesh) obj.dispose();
+  scene?.traverse((object) => {
+    if (object.geometry) buffers.add(object.geometry);
+    if (object.material) materials.add(object.material);
+    if (object.isInstancedMesh) object.dispose();
   });
-  buffers.forEach((obj) => obj.dispose());
-  materials.forEach((obj) => obj.dispose());
-  scene?.clear();
+  for (const geometry of buffers) geometry.dispose();
+  for (const material of materials) material.dispose();
   renderer?.dispose();
   renderer?.forceContextLoss();
   renderer?.domElement.remove();
@@ -407,56 +658,84 @@ onUnmounted(() => {
     ref="host"
     class="hydro-canvas"
     :data-grid-cells="geometry.cells.length"
-    :data-iso-triangles="triangles"
+    :data-iso-triangles="isoVisible ? triangles : 0"
     :data-vertical-scale="verticalScale"
+    :data-field-mode="fieldMode"
   >
-    <div class="hydro-axis-key" aria-label="坐标轴">
-      <span>X</span><span>Y</span><span>Z 高程</span> · Hydro Local (m)
+    <div class="orientation" aria-label="Hydro Local 坐标方向">
+      <canvas ref="compass" width="100" height="90" aria-hidden="true"></canvas>
+      <span>HYDRO LOCAL · m</span>
     </div>
-    <button type="button" class="hydro-fit" @click="fit">聚焦含水层</button>
+    <button
+      v-if="well"
+      ref="wellLabel"
+      class="well-label"
+      type="button"
+      hidden
+      :aria-label="'画布井位 ' + well.id"
+      :aria-pressed="selected === well.cellId"
+      @click="emit('cell', well.cellId)"
+    >
+      {{ well.id }}
+    </button>
+    <span ref="rulerLabel" class="ruler-label" hidden></span>
   </div>
 </template>
+
 <style scoped>
 .hydro-canvas {
   position: relative;
   height: 100%;
   min-height: 260px;
   overflow: hidden;
-  background: #111e29;
 }
-.hydro-canvas :deep(canvas) {
+.hydro-canvas :deep(canvas[role='img']) {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   touch-action: none;
 }
-.hydro-axis-key,
-.hydro-fit {
+.orientation {
   position: absolute;
-  z-index: 1;
-  padding: 6px 9px;
-}
-.hydro-axis-key {
-  left: 12px;
-  bottom: 10px;
-  color: #acc7cd;
-  font-size: 11px;
-  background: #14222be8;
+  bottom: 15px;
+  left: 16px;
+  color: #91acba;
+  text-align: center;
+  font-size: 9px;
+  letter-spacing: 0.08em;
   pointer-events: none;
 }
-.hydro-axis-key span {
-  margin-right: 7px;
-  color: #f58484;
+.orientation canvas {
+  display: block;
+  width: 100px;
+  height: 90px;
 }
-.hydro-axis-key span:nth-child(2) {
-  color: #93d29b;
+.well-label,
+.ruler-label {
+  position: absolute;
+  z-index: 2;
+  transform: translate(10px, -50%);
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: #122936;
+  color: #a6f1e9;
+  font-variant-numeric: tabular-nums;
 }
-.hydro-axis-key span:nth-child(3) {
-  color: #8ab2f6;
+.well-label {
+  border: 1px solid #447e7e;
 }
-.hydro-fit {
-  top: 12px;
-  right: 12px;
+.well-label[aria-pressed='true'] {
+  border-color: #ffdc88;
+  color: #ffdc88;
+}
+.ruler-label {
+  transform: translate(-50%, 9px);
+  pointer-events: none;
+  font-size: 11px;
+  color: #bed8e7;
+}
+[hidden] {
+  display: none !important;
 }
 </style>
