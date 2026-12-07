@@ -4,8 +4,9 @@ import CreateTaskForm from './CreateTaskForm.vue';
 import {validateCustomTask} from './customTasks';
 import {requestJSON} from './sceneClient';
 import {validatePlanning,selectionBody} from './planning';
+import {verifyFrozen} from './taskCenter/runClient';
 const props=defineProps({scene:Object,mode:String,replay:Object,frame:Object});
-const emit=defineEmits(['configured','invalidated','update:mode','metadata']);
+const emit=defineEmits(['configured','invalidated','update:mode','metadata','draft']);
 const metadata=ref(null),selected=ref([]),assignments=ref({}),risk=ref('control'),traffic=ref('emergency_only'),closure=ref(''),error=ref(''),busy=ref(false),compiled=ref(null);
 const controller=new AbortController();let disposed=false,generation=0;
 const base=()=>`/api/v1/scene-catalog/${props.scene.scenario_id}/versions/${props.scene.scenario_version}`;
@@ -18,12 +19,12 @@ const taskGroups=computed(()=>[{title:'原始五项任务池',tasks:resources.va
 async function refresh(){const value=validatePlanning(await requestJSON(base()+'/planning',{signal:controller.signal}),props.scene);for(const entry of value.custom_tasks??[])await validateCustomTask(entry,value);if(!disposed){metadata.value=value;emit('metadata',value);}return value;}
 const eligible=task=>resources.value?.vehicles.filter(v=>origin(v.vehicle_id)?.depot_id===task.depot_id)??[];
 async function taskCreated(){try{await refresh();}catch(e){if(!disposed)error.value=e.message;}}
-function invalidate(){generation++;compiled.value=null;emit('invalidated');}
+function invalidate(){generation++;compiled.value=null;emit('invalidated');emit('draft',selectionBody(props.scene,{mode:props.mode,selected:selected.value,assignments:assignments.value,closure:closure.value,risk:risk.value,traffic:traffic.value}));}
 watch(()=>props.mode,invalidate);watch([selected,assignments,risk,closure,traffic],invalidate,{deep:true});
 async function configure(){const ticket=generation;busy.value=true;error.value='';try{
  const body=selectionBody(props.scene,{mode:props.mode,selected:selected.value,assignments:assignments.value,closure:closure.value,risk:risk.value,traffic:traffic.value});
  const result=await requestJSON(base()+'/configurations',{body,signal:controller.signal});
- if(result.scenario.scenario_id!==props.scene.scenario_id||result.scenario.scenario_version!==props.scene.scenario_version||result.configuration.manifest_sha256!==props.scene.manifest_sha256||result.parameter.data.scenario.id!==props.scene.scenario_id||result.parameter.data.scenario.version!==props.scene.scenario_version)throw Error('Compiled scene identity mismatch');
+ verifyFrozen(result,props.scene,props.mode,body);
  if(!disposed&&ticket===generation){compiled.value=result;emit('configured',result);}
  }catch(e){if(!disposed)error.value=e.message;}finally{if(!disposed)busy.value=false;}}
 onMounted(async()=>{busy.value=true;try{const value=await refresh();if(!disposed)closure.value=value.context.closures?.[0]?.case_id??'';}catch(e){if(!disposed)error.value=e.message;}finally{if(!disposed)busy.value=false;}});
