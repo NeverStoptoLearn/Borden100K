@@ -1,27 +1,26 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue';
-import modelConfig from '../../../../borden3d_config.json';
 import TwinViewport from './TwinViewport.vue';
-import { buildTwinSpatial } from './spatial';
+import { loadReleaseTwin } from './adapters/releaseAdapter';
+import { loadResearchSnapshot, loadResearchTwin } from './adapters/researchV8';
 import { createDisplayScale } from '../hydro3d/displayScale';
-import { buildHydroGeometry, readHydroCell } from '../hydro3d/geometry';
-import { loadHydroRun } from '../hydro3d/hydroRun';
-import { bindHydroWells } from '../hydro3d/selection';
-import {
-  bindHydroLink,
-  hydroLinkHref,
-  makeHydroLink,
-  mapWellForHydro,
-  readHydroLink,
-} from '../hydro3d/viewLink';
-import { loadVisualization } from '../hydro3d/visualizationContract';
+import { readHydroCell } from '../hydro3d/geometry';
+import { hydroLinkHref, makeHydroLink, mapWellForHydro, readHydroLink } from '../hydro3d/viewLink';
 import { defaultReplayRun, modeLabel } from '../runSelection';
 import { identity, latestRequests, requestJSON } from '../sceneClient';
 import { dataBounds } from '../mapGeometry';
 import { roadStatus } from './assets/registry';
 
 const props = defineProps({ search: { type: String, default: '' }, from: String });
+const launchQuery = new URLSearchParams(props.search);
+const researchMode = launchQuery.get('source') === 'research-v8';
+const researchSeconds = ref(690);
+const snapshotFrame = shallowRef(null);
+const snapshotError = ref('');
+const snapshotBusy = ref(false);
+const sourceIsPortal = location.pathname === '/science/';
 const requests = latestRequests();
+const snapshots = latestRequests();
 const scenes = ref([]);
 const sceneId = ref('');
 const version = ref(0);
@@ -115,14 +114,24 @@ const activeAsset = computed(
     run.value?.spatial.assets.get(selectedAsset.value) ??
     assets.value.find((row) => row.asset_type === 'wellhead' && row.cellId === selected.value),
 );
+const relatedEdge = computed(() => {
+  const selectedWell = linkedWells.value[0]?.id ?? activeAsset.value?.wellId;
+  return (
+    run.value?.business?.find((row) => row.assignment.well_id === selectedWell)?.assignment
+      .to_edge ?? null
+  );
+});
+const snapshotVehicles = computed(() => snapshotFrame.value?.vehicles ?? []);
 const groundStatus = computed(() =>
   activeAsset.value?.asset_type === 'road'
-    ? roadStatus(
-        activeAsset.value.source_ids,
-        run.value.executedTrafficRequest?.payload,
-        relativeDay.value * 86400,
-        run.value.observedTrafficEnd,
-      )
+    ? researchMode
+      ? '见 v8 归档交通快照及接入边'
+      : roadStatus(
+          activeAsset.value.source_ids,
+          run.value.executedTrafficRequest?.payload,
+          relativeDay.value * 86400,
+          run.value.observedTrafficEnd,
+        )
     : '',
 );
 const assetBounds = computed(() =>
@@ -139,6 +148,11 @@ const relativeDay = computed(() =>
 const format = (value) =>
   Number(value).toLocaleString('en-US', { useGrouping: false, maximumFractionDigits: 4 });
 const hydroHref = computed(() => {
+  if (researchMode)
+    return (
+      '/science/?view=hydro3d&research_archive=v8&scenario_s=' +
+      (snapshotFrame.value?.acceptedSeconds ?? researchSeconds.value)
+    );
   if (!run.value) return '/?view=hydro3d';
   const wellId = linkedWells.value.find((well) => mapWellForHydro(run.value, well.id))?.id ?? null;
   return hydroLinkHref(makeHydroLink(run.value, { wellId, day: day.value }));
@@ -156,6 +170,10 @@ function chooseAsset(id) {
   if (!asset) return;
   selectedAsset.value = id;
   selected.value = asset.cellId ?? null;
+}
+function chooseVehicle(id) {
+  const row = run.value?.business?.find((item) => item.vehicle.vehicle_id === id);
+  if (row) chooseCell(row.assignment.cell_id);
 }
 function resetCamera() {
   orientation.value = 'iso';
@@ -189,18 +207,9 @@ async function selectRun(link = null) {
   if (!id || !scene) return;
   const started = performance.now();
   try {
-    const replay = await loadHydroRun(id, { signal: tx.signal, expectedScene: scene });
+    const replay = await loadReleaseTwin(id, { scene, link, signal: tx.signal });
     if (!tx.current()) return;
-    const navigation = link ? bindHydroLink(link, replay) : null;
-    const geometry = buildHydroGeometry(modelConfig, replay.profile, replay.concentration);
-    const wells = bindHydroWells(replay, geometry);
-    const publication = await loadVisualization(replay, geometry, { signal: tx.signal });
-    if (!tx.current()) return;
-    const spatial = buildTwinSpatial(replay, geometry, wells);
-    const colorMax = replay.concentration.C.reduce(
-      (previous, row) => row.reduce((maximum, value) => Math.max(maximum, value), previous),
-      0,
-    );
+    const { navigation, spatial } = replay;
     frameIndex.value =
       navigation?.frameIndex ??
       Math.max(
@@ -216,15 +225,7 @@ async function selectRun(link = null) {
       (end, row) => Math.max(end, row.event_time_s ?? row.pump_stop_s ?? 0),
       0,
     );
-    run.value = {
-      ...replay,
-      geometry,
-      wells,
-      publication,
-      spatial,
-      observedTrafficEnd,
-      colorMax: colorMax || 1,
-    };
+    run.value = { ...replay, observedTrafficEnd };
     loadMilliseconds.value = performance.now() - started;
   } catch (cause) {
     if (tx.current()) error.value = cause.message;
@@ -263,10 +264,49 @@ async function selectScene(latest = false, link = null) {
   }
 }
 
+async function setResearchTime(seconds) {
+  if (!run.value?.business?.length) return;
+  const tx = snapshots.begin();
+  researchSeconds.value = seconds;
+  snapshotError.value = '';
+  snapshotBusy.value = true;
+  try {
+    const accepted = await loadResearchSnapshot(run.value, seconds, { signal: tx.signal });
+    if (!tx.current()) return;
+    snapshotFrame.value = accepted;
+    frameIndex.value = accepted.nativeIndex;
+  } catch (cause) {
+    if (tx.current()) snapshotError.value = cause.message;
+  } finally {
+    if (tx.current()) snapshotBusy.value = false;
+  }
+}
+
 onMounted(async () => {
   const tx = requests.begin();
   busy.value = true;
   try {
+    const source = launchQuery.get('source');
+    if (launchQuery.getAll('source').length > 1 || (source && !researchMode))
+      throw Error('综合三维数据来源无效');
+    if (researchMode) {
+      if ([...launchQuery.keys()].some((key) => key.startsWith('hydro_')))
+        throw Error('研究版入口使用独立归档身份');
+      const result = await loadResearchTwin({
+        signal: tx.signal,
+        scenarioSeconds: researchSeconds.value,
+      });
+      if (!tx.current()) return;
+      sceneId.value = result.identity.scenario_id;
+      version.value = result.identity.scenario_version;
+      runId.value = result.identity.run_id;
+      snapshotFrame.value = result.snapshotFrame;
+      frameIndex.value = result.snapshotFrame?.nativeIndex ?? result.initialFrameIndex;
+      mode.value = result.spatial.surface ? 'combined' : 'subsurface';
+      run.value = result;
+      loadMilliseconds.value = result.loadMilliseconds;
+      return;
+    }
     const link = readHydroLink(props.search);
     const catalog = await requestJSON('/api/v1/scene-catalog', { signal: tx.signal });
     if (!tx.current()) return;
@@ -291,7 +331,10 @@ onMounted(async () => {
     if (tx.current()) busy.value = false;
   }
 });
-onUnmounted(() => requests.cancel());
+onUnmounted(() => {
+  requests.cancel();
+  snapshots.cancel();
+});
 
 function back() {
   history.back();
@@ -302,41 +345,72 @@ function back() {
   <div class="twin-workspace" aria-label="Borden100K 综合三维工作台">
     <header class="twin-header">
       <strong>Borden100K <span>综合三维</span></strong>
-      <label
-        >场景
-        <select v-model="sceneId" aria-label="综合场景" @change="selectScene(true)">
-          <option v-for="id in ids" :key="id" :value="id">{{ label(id) }}</option>
-        </select>
-      </label>
-      <label
-        >版本
-        <select v-model.number="version" aria-label="综合场景版本" @change="selectScene()">
-          <option v-for="row in versions" :key="row.scenario_version" :value="row.scenario_version">
-            v{{ row.scenario_version }}
-          </option>
-        </select>
-      </label>
-      <label
-        >Run
-        <select v-model="runId" aria-label="综合成功运行" @change="selectRun()">
-          <option value="">选择成功运行</option>
-          <option v-for="row in runs" :key="row.run_id" :value="row.run_id" :title="row.run_id">
-            {{ row.run_id.slice(0, 8) }} · {{ modeLabel(row) }}
-          </option>
-        </select>
-      </label>
+      <template v-if="researchMode">
+        <span>Borden v8 · research-v2 · eval-0000</span>
+        <label v-if="run?.business.length"
+          >静态回放快照
+          <select
+            aria-label="研究归档回放时刻"
+            :value="researchSeconds"
+            @change="setResearchTime(Number($event.target.value))"
+          >
+            <option :value="690">690 s</option>
+            <option :value="1380">1380 s</option>
+          </select>
+        </label>
+      </template>
+      <template v-else>
+        <label
+          >场景
+          <select v-model="sceneId" aria-label="综合场景" @change="selectScene(true)">
+            <option v-for="id in ids" :key="id" :value="id">{{ label(id) }}</option>
+          </select>
+        </label>
+        <label
+          >版本
+          <select v-model.number="version" aria-label="综合场景版本" @change="selectScene()">
+            <option
+              v-for="row in versions"
+              :key="row.scenario_version"
+              :value="row.scenario_version"
+            >
+              v{{ row.scenario_version }}
+            </option>
+          </select>
+        </label>
+        <label
+          >Run
+          <select v-model="runId" aria-label="综合成功运行" @change="selectRun()">
+            <option value="">选择成功运行</option>
+            <option v-for="row in runs" :key="row.run_id" :value="row.run_id" :title="row.run_id">
+              {{ row.run_id.slice(0, 8) }} · {{ modeLabel(row) }}
+            </option>
+          </select>
+        </label>
+      </template>
       <nav aria-label="工作台导航">
         <button v-if="from" type="button" @click="back">
           返回{{ from === 'hydro' ? '地下科学' : '地图' }}
         </button>
-        <a v-if="from !== 'map'" href="/">区域地图</a>
+        <a v-if="researchMode" href="/">原 v8 地图与分屏</a>
+        <a v-else-if="from !== 'map'" href="/">区域地图</a>
         <a :href="hydroHref">{{ from === 'hydro' ? '同步帧到地下科学' : '地下科学' }}</a>
+        <a v-if="researchMode" href="/science/?view=twin3d">发行版综合三维</a>
+        <a v-else-if="sourceIsPortal" href="/science/?view=twin3d&amp;source=research-v8"
+          >Borden v8 研究版</a
+        >
       </nav>
     </header>
     <p v-if="error" class="twin-status" role="alert">{{ error }}</p>
     <p v-else-if="busy" class="twin-status" role="status">正在校验运行与原生浓度…</p>
     <p v-else-if="!run" class="twin-status">请选择带原生浓度的成功运行。</p>
     <template v-else>
+      <p v-if="researchMode && !run.spatial.surface" class="twin-status" role="status">
+        v8 地上地下组合暂不可用。{{ run.mapping.reason }}
+      </p>
+      <p v-if="researchMode && (snapshotBusy || snapshotError)" class="twin-status" role="status">
+        {{ snapshotBusy ? '正在读取归档静态快照…' : snapshotError }}
+      </p>
       <div class="twin-tools">
         <div class="twin-modes" role="group" aria-label="综合观察模式">
           <button
@@ -398,11 +472,14 @@ function back() {
             :grid-visible="gridVisible"
             :contours-visible="contoursVisible"
             :ground-asset="activeAsset?.asset_id ?? null"
+            :related-edge="relatedEdge"
+            :snapshot-vehicles="snapshotVehicles"
             :threshold="threshold"
             :filter-threshold="filterThreshold"
             :selected="selected"
             @select="chooseCell"
             @select-asset="chooseAsset"
+            @select-vehicle="chooseVehicle"
             @metrics="renderMetrics = $event"
             @failure="error = $event"
           />
@@ -410,7 +487,9 @@ function back() {
             <strong>{{ label(sceneId) }} · v{{ version }}</strong>
             <span>{{
               run.spatial.surface
-                ? 'Synthetic · view_only · ' + run.spatial.georeferenceStatus
+                ? researchMode
+                  ? 'UTM 17N · view_only · DISPLAY-ONLY SURFACE'
+                  : 'Synthetic · view_only · ' + run.spatial.georeferenceStatus
                 : 'Hydro Local · 独立地下视图'
             }}</span>
             <span>{{ run.profile }} · {{ run.geometry.cells.length }} 个有效单元</span>
@@ -441,7 +520,7 @@ function back() {
         <aside class="twin-panel" aria-label="综合三维属性">
           <section>
             <h2>显示图层</h2>
-            <label v-if="run.spatial.surface" class="twin-control">
+            <label v-if="run.spatial.surface?.grid" class="twin-control">
               <span>高程等值线</span>
               <input v-model="contoursVisible" aria-label="高程等值线" type="checkbox" />
             </label>
@@ -468,7 +547,7 @@ function back() {
                 min="0.05"
                 max="1"
                 step="0.01"
-                :disabled="!run.spatial.surface"
+                :disabled="!run.spatial.surface?.grid"
               />
             </label>
             <label class="twin-slider"
@@ -580,8 +659,15 @@ function back() {
                 <dd>{{ assetBounds }} m</dd>
               </template>
               <template v-if="activeAsset.point">
-                <dt>Service Local</dt>
-                <dd>{{ activeAsset.point.map(format).join(', ') }} m</dd>
+                <dt>{{ researchMode ? 'UTM 17N XY' : 'Service Local' }}</dt>
+                <dd>
+                  {{
+                    (researchMode ? activeAsset.point.slice(0, 2) : activeAsset.point)
+                      .map(format)
+                      .join(', ')
+                  }}
+                  m
+                </dd>
               </template>
               <template v-if="activeAsset.wellId">
                 <dt>关联井位</dt>
@@ -639,11 +725,47 @@ function back() {
                 }}
               </dd>
               <template v-for="well in linkedSurface" :key="well.id">
-                <dt>{{ well.id }} Service Local</dt>
-                <dd>{{ well.surface.map(format).join(', ') }} m</dd>
+                <dt>{{ well.id }} {{ researchMode ? 'UTM 17N XY' : 'Service Local' }}</dt>
+                <dd>
+                  {{
+                    (researchMode ? well.surface.slice(0, 2) : well.surface).map(format).join(', ')
+                  }}
+                  m
+                </dd>
               </template>
             </dl>
             <p v-if="linkedSurface.length" class="twin-note">井位—计算单元示意连接</p>
+          </section>
+          <section v-if="researchMode && run.business.length" aria-label="研究方案业务对象">
+            <h2>归档任务与车辆</h2>
+            <dl v-for="{ assignment, event } in run.business" :key="assignment.task_id">
+              <dt>task_id</dt>
+              <dd>{{ assignment.task_id }}</dd>
+              <dt>vehicle_id</dt>
+              <dd>{{ assignment.vehicle_id }}</dd>
+              <dt>接入 edge_id</dt>
+              <dd>{{ assignment.to_edge }}</dd>
+              <dt>井位与单元</dt>
+              <dd>{{ assignment.well_id }} · cell {{ assignment.cell_id }}</dd>
+              <dt>运行时序</dt>
+              <dd>
+                到达 {{ event.vehicle_arrival_s }} s · 安装 {{ event.install_complete_s }} s · 抽水
+                {{ event.pump_start_s }}–{{ event.pump_stop_s }} s
+              </dd>
+              <dt>抽水流量</dt>
+              <dd>{{ event.extraction_rate_m3_day }} m³/day</dd>
+              <dt>回放阶段</dt>
+              <dd>{{ snapshotFrame?.phases.get(event.task_id)?.phase ?? '暂无快照' }}</dd>
+              <dt>SUMO 回放 UTM XY</dt>
+              <dd>
+                {{
+                  snapshotVehicles
+                    .find((row) => row.vehicle_id === event.vehicle_id)
+                    ?.position_m.map(format)
+                    .join(', ') ?? '当前归档帧未列出该车'
+                }}
+              </dd>
+            </dl>
           </section>
           <section>
             <details class="twin-source">
@@ -653,19 +775,44 @@ function back() {
                 <dd>{{ runId }}</dd>
                 <dt>浓度 SHA256</dt>
                 <dd>{{ run.artifact.sha256 }}</dd>
-                <dt>模型签名</dt>
-                <dd>{{ run.hydro.payload.model_signature }}</dd>
-                <dt>场景清单</dt>
-                <dd>{{ run.sceneBinding.manifest_sha256 }}</dd>
+                <template v-if="researchMode">
+                  <dt>模型内核 SHA256</dt>
+                  <dd>{{ run.research.engineSha256 }}</dd>
+                  <dt>物理配置 SHA256</dt>
+                  <dd>{{ run.research.configSha256 }}</dd>
+                  <dt>路网 SHA256</dt>
+                  <dd>{{ run.research.networkSha256 }}</dd>
+                  <dt>映射控制点</dt>
+                  <dd>
+                    {{ run.mapping.controls?.length ?? 0 }} · 最大残差
+                    {{ format(run.mapping.maxResidualM ?? 0) }} m
+                  </dd>
+                  <dt>场景验证和道路索引</dt>
+                  <dd>{{ format(run.roadValidationMs ?? 0) }} ms</dd>
+                </template>
+                <template v-else>
+                  <dt>模型签名</dt>
+                  <dd>{{ run.hydro.payload.model_signature }}</dd>
+                  <dt>场景清单</dt>
+                  <dd>{{ run.sceneBinding.manifest_sha256 }}</dd>
+                </template>
                 <dt>科学几何</dt>
                 <dd>
                   {{ run.publication ? '已校验 visualization-v1' : '原生 NPZ 与冻结模型重建' }}
                 </dd>
                 <template v-if="run.spatial.surface">
                   <dt>地表</dt>
-                  <dd>合成场景原始高程网格 · 局部三角面裁切</dd>
-                  <dt>原始网格间距</dt>
-                  <dd>{{ run.spatial.surface.grid.spacing_m.join(' × ') }} m</dd>
+                  <dd>
+                    {{
+                      researchMode
+                        ? 'DISPLAY-ONLY SURFACE · 地上对象使用展示高程'
+                        : '合成场景原始高程网格 · 局部三角面裁切'
+                    }}
+                  </dd>
+                  <template v-if="run.spatial.surface.grid">
+                    <dt>原始网格间距</dt>
+                    <dd>{{ run.spatial.surface.grid.spacing_m.join(' × ') }} m</dd>
+                  </template>
                   <dt>Render World 原点 XY</dt>
                   <dd>{{ run.spatial.origin.map(format).join(', ') }} m</dd>
                   <dt>展示变换</dt>
@@ -690,28 +837,39 @@ function back() {
         :data-run-id="runId"
         :data-frame-index="frameIndex"
         :data-model-day="day"
-        :data-model-signature="run.hydro.payload.model_signature"
+        :data-model-signature="run.hydro?.payload.model_signature"
         :data-npz-sha256="run.artifact.sha256"
+        :data-source-type="run.identity.source_type"
+        :data-requested-seconds="researchMode ? researchSeconds : undefined"
+        :data-accepted-seconds="snapshotFrame?.acceptedSeconds"
+        :data-sample-seconds="snapshotFrame?.sampleSeconds"
       >
-        <button type="button" :disabled="frameIndex === 0" @click="goFrame(frameIndex - 1)">
-          上一帧
-        </button>
-        <select
-          aria-label="综合原生浓度帧"
-          :value="frameIndex"
-          @change="goFrame(Number($event.target.value))"
-        >
-          <option v-for="(time, index) in run.concentration.times_day" :key="time" :value="index">
-            #{{ index }} · {{ time }} d
-          </option>
-        </select>
-        <button
-          type="button"
-          :disabled="frameIndex === run.concentration.times_day.length - 1"
-          @click="goFrame(frameIndex + 1)"
-        >
-          下一帧
-        </button>
+        <template v-if="researchMode && (snapshotFrame || run.business.length)">
+          <span>请求 {{ researchSeconds }} s</span>
+          <span>接受 {{ snapshotFrame?.acceptedSeconds ?? '—' }} s</span>
+          <span>NPZ 采样 {{ snapshotFrame?.sampleSeconds ?? '—' }} s · #{{ frameIndex }}</span>
+        </template>
+        <template v-else>
+          <button type="button" :disabled="frameIndex === 0" @click="goFrame(frameIndex - 1)">
+            上一帧
+          </button>
+          <select
+            aria-label="综合原生浓度帧"
+            :value="frameIndex"
+            @change="goFrame(Number($event.target.value))"
+          >
+            <option v-for="(time, index) in run.concentration.times_day" :key="time" :value="index">
+              #{{ index }} · {{ time }} d
+            </option>
+          </select>
+          <button
+            type="button"
+            :disabled="frameIndex === run.concentration.times_day.length - 1"
+            @click="goFrame(frameIndex + 1)"
+          >
+            下一帧
+          </button>
+        </template>
         <span
           >Model day {{ day }} · 相对参考日 {{ relativeDay > 0 ? '+' : ''
           }}{{ format(relativeDay) }} d</span

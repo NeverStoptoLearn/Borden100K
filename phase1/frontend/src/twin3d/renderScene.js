@@ -3,6 +3,7 @@ import { createHydroTransform } from '../hydro3d/geometry';
 import { aquiferSurfaces, cellEdges } from '../hydro3d/renderMeshes';
 import { groundObject, terrainLayer } from './assets/groundRender';
 import { facilityObject } from './assets/facilities';
+import { buildRoadBatch } from './assets/roadBatch';
 
 export function group(parent, name) {
   const layer = new T.Group();
@@ -18,10 +19,23 @@ function geometry(points) {
 export function buildSurface(root, spatial) {
   if (!spatial.surface) return null;
   const terrain = terrainLayer(root, spatial);
+  if (spatial.surface.renderTerrain === false) {
+    terrain.patch.visible = false;
+    root.getObjectByName('SurfaceBoundary').visible = false;
+  }
   const roads = group(root, 'RoadGroup');
+  const batch =
+    spatial.surface.renderTerrain === false
+      ? buildRoadBatch(
+          roads,
+          [...spatial.assets.values()].filter((row) => row.asset_type === 'road'),
+          terrain.toWorld,
+        )
+      : null;
   const assets = group(root, 'GroundEngineeringAssets');
   const objects = new Map();
   for (const record of spatial.assets.values()) {
+    if (batch && record.asset_type === 'road') continue;
     const parent = ['road', 'bridge'].includes(record.asset_type) ? roads : assets;
     const node = group(parent, record.asset_id);
     const object =
@@ -53,14 +67,20 @@ export function buildSurface(root, spatial) {
     bounds.expandByPoint(point.clone().sub(pad));
     bounds.expandByPoint(point.add(pad));
   }
-  return { ...terrain, objects, bounds };
+  return { ...terrain, objects, bounds, batch };
 }
 
-export function updateEngineering(objects, { xray, wellsVisible, selected }) {
+export function updateEngineering(objects, { xray, wellsVisible, selected, relatedEdge }) {
   for (const [id, { node, materials, record, highlight }] of objects) {
     node.visible = record.asset_type !== 'wellhead' || wellsVisible;
     const active = id === selected;
-    if (highlight) highlight.visible = active;
+    const related = Boolean(
+      relatedEdge && record.asset_type === 'road' && record.source_ids.includes(relatedEdge),
+    );
+    if (highlight) {
+      highlight.visible = active || related;
+      highlight.material.color.set(active ? '#ffe298' : '#6dc7c2');
+    }
     for (const { material, opacity } of materials) {
       const region = ['city', 'river'].includes(record.asset_type);
       material.opacity = region
@@ -71,14 +91,17 @@ export function updateEngineering(objects, { xray, wellsVisible, selected }) {
   }
 }
 
-export function pickEngineering(raycaster, objects, visible, includeRegions) {
+export function pickEngineering(raycaster, objects, visible, includeRegions, batch = null) {
   if (!visible) return null;
   const meshes = [...objects.values()].flatMap(({ node, meshes, record }) =>
     node.visible && (includeRegions || !['city', 'river'].includes(record.asset_type))
       ? meshes
       : [],
   );
-  return raycaster.intersectObjects(meshes, false)[0]?.object.userData.assetId ?? null;
+  if (batch) meshes.push(batch.mesh);
+  const hit = raycaster.intersectObjects(meshes, false)[0];
+  if (hit && hit.object === batch?.mesh) return batch.assetAt(hit.faceIndex);
+  return hit?.object.userData.assetId ?? null;
 }
 
 export function buildSubsurface(root, source) {
