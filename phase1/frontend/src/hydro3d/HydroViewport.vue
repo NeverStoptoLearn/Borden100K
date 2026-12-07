@@ -3,6 +3,7 @@ import { onMounted, onUnmounted, ref, watch } from 'vue';
 import * as T from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { createHydroTransform } from './geometry';
+import { buildIsosurface } from './isosurface';
 
 const props = defineProps({
   geometry: { type: Object, required: true },
@@ -11,12 +12,19 @@ const props = defineProps({
   boundaryVisible: Boolean,
   gridVisible: Boolean,
   colorVisible: Boolean,
+  isoVisible: Boolean,
+  threshold: { type: Number, default: 1 },
+  clip: Boolean,
+  clipY: { type: Number, default: 0 },
+  verticalScale: { type: Number, default: 1 },
   selected: { type: Number, default: null },
 });
 const emit = defineEmits(['cell', 'failure']);
-const host = ref(null);
+const host = ref(null), triangles = ref(0);
+const plane = new T.Plane(new T.Vector3(0,0,1),0);
+const planes = [plane], unclipped = [];
 let renderer, scene, camera, controls, resize;
-let model, colored, grid, outline, boundary;
+let model, colored, grid, outline, boundary, iso, originY;
 let start, viewTransform, modelBounds;
 const indices = new Map();
 const ray = new T.Raycaster();
@@ -26,7 +34,13 @@ const viridis = ['#440154', '#3b528b', '#21918c', '#5ec962', '#fde725'].map(valu
 const tempColor = new T.Color();
 
 function draw() {
-  if (renderer && scene && camera) renderer.render(scene, camera);
+  if (!renderer || !scene || !camera) return;
+  const startTime = performance.now();
+  renderer.render(scene, camera);
+  if (host.value) {
+    host.value.dataset.frameMs = (performance.now() - startTime).toFixed(3);
+    host.value.dataset.buffers = String(renderer.info.memory.geometries);
+  }
 }
 
 // Clip triangulated pieces by X before mapping them onto each affine bed strip.
@@ -90,6 +104,42 @@ function updateColors() {
   draw();
 }
 
+function updateIso() {
+  if (!iso) return;
+  const startTime = performance.now();
+  iso.visible = props.isoVisible;
+  const positions = props.isoVisible ? buildIsosurface(props.geometry,props.values,props.threshold) : new Float32Array();
+  for (let i=0;i<positions.length;i+=3) {
+    const point=viewTransform.toRender([positions[i],positions[i+1],positions[i+2]]);
+    positions.set(point,i);
+  }
+  const next = new T.BufferGeometry().setAttribute('position',new T.Float32BufferAttribute(positions,3));
+  next.computeVertexNormals();
+  iso.geometry.dispose();
+  iso.geometry = next;
+  triangles.value=positions.length/9;
+  host.value.dataset.isoMs=(performance.now()-startTime).toFixed(3);
+  draw();
+}
+
+function updateDisplay() {
+  if (!model) return;
+  plane.constant = props.clipY - originY;
+  const active = props.clip ? planes : unclipped;
+  model.traverse(obj => {
+    if (!obj.material || obj.material.clippingPlanes === active) return;
+    obj.material.clippingPlanes=active;
+    obj.material.needsUpdate=true;
+  });
+  if (model.scale.y!==props.verticalScale) {
+    model.scale.y=props.verticalScale;
+    model.updateMatrixWorld(true);
+    modelBounds=new T.Box3().setFromObject(colored);
+    fit();
+  }
+  draw();
+}
+
 function updateLayers() {
   if (!model) return;
   boundary.visible = props.boundaryVisible;
@@ -132,19 +182,23 @@ function pick(event) {
   const { left, top, width, height } = renderer.domElement.getBoundingClientRect();
   pointer.set((event.clientX-left)/width*2-1, 1-(event.clientY-top)/height*2);
   ray.setFromCamera(pointer,camera);
-  const hit = ray.intersectObjects([colored,grid].filter(obj => obj.visible),false)[0];
+  const hit = ray.intersectObjects([colored,grid].filter(obj => obj.visible),false)
+    .find(item=>!props.clip || plane.distanceToPoint(item.point)>=-1e-7);
   if (hit?.instanceId !== undefined) emit('cell', props.geometry.cells[hit.instanceId].id);
 }
 
 onMounted(() => {
   try {
+    const buildStarted=performance.now();
     const source = props.geometry;
     const [midX,midY] = source.boundary.reduce(([x,y],p) => [x+p[0]/source.boundary.length,y+p[1]/source.boundary.length], [0,0]);
+    originY=midY;
     viewTransform = createHydroTransform([midX,midY,source.top],1);
     scene = new T.Scene();
     scene.background = new T.Color('#111e29');
     camera = new T.PerspectiveCamera(43,1,.1,100000);
     renderer = new T.WebGLRenderer({ antialias:true });
+    renderer.localClippingEnabled=true;
     renderer.setPixelRatio(Math.min(devicePixelRatio,2));
     renderer.domElement.setAttribute('aria-label','Borden3D 局部科学画布');
     renderer.domElement.setAttribute('role','img');
@@ -171,7 +225,9 @@ onMounted(() => {
     boundary.add(edges);
     outline = new T.LineSegments(new T.EdgesGeometry(box),new T.LineBasicMaterial({color:'#fff4b8',depthTest:false}));
     outline.renderOrder=20;
-    model.add(boundary,colored,grid,outline);
+    iso=new T.Mesh(new T.BufferGeometry(),new T.MeshBasicMaterial({color:'#ffbc64',side:T.DoubleSide,transparent:true,opacity:.82,depthWrite:false}));
+    iso.renderOrder=3;
+    model.add(boundary,colored,grid,iso,outline);
     modelBounds = new T.Box3().setFromObject(model);
     const axes = new T.AxesHelper(Math.max(source.dx,source.dy)*1.6);
     axes.position.copy(modelBounds.min);
@@ -181,8 +237,11 @@ onMounted(() => {
     renderer.domElement.addEventListener('pointerup',pick);
     resize = new ResizeObserver(size);
     resize.observe(host.value);
+    host.value.dataset.geometryMs=(performance.now()-buildStarted).toFixed(3);
     updateColors();
     updateLayers();
+    updateIso();
+    updateDisplay();
     size();
     fit();
   } catch (cause) {
@@ -190,6 +249,8 @@ onMounted(() => {
   }
 });
 watch(() => [props.values, props.colorMax],updateColors);
+watch(() => [props.values, props.isoVisible, props.threshold],updateIso);
+watch(() => [props.clip, props.clipY, props.verticalScale],updateDisplay);
 watch(() => [props.selected, props.boundaryVisible, props.gridVisible, props.colorVisible],updateLayers);
 onUnmounted(() => {
   resize?.disconnect();
@@ -213,7 +274,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div ref="host" class="hydro-canvas" :data-grid-cells="geometry.cells.length">
+  <div ref="host" class="hydro-canvas" :data-grid-cells="geometry.cells.length" :data-iso-triangles="triangles" :data-vertical-scale="verticalScale">
     <div class="hydro-axis-key"><span>X</span><span>Y</span><span>Z 高程</span> · Hydro Local (m)</div>
     <button type="button" class="hydro-fit" @click="fit">聚焦含水层</button>
   </div>

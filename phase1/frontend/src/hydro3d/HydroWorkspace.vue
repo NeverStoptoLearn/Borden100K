@@ -15,6 +15,15 @@ const data = shallowRef(null);
 const frameIndex = ref(0);
 const selected = ref(null);
 const boundaryVisible = ref(true), gridVisible = ref(false), colorVisible = ref(true);
+const isoVisible=ref(true), threshold=ref(1), clip=ref(false), clipY=ref(0), verticalScale=ref(1);
+const yLimits=computed(()=> {
+  const ys=data.value?.geometry.boundary.map(p=>p[1])??[0,1];
+  return [Math.min(...ys),Math.max(...ys)];
+});
+function resetClip(){clipY.value=(yLimits.value[0]+yLimits.value[1])/2;}
+function setThreshold(value){
+  if(value.trim()&&Number.isFinite(Number(value))&&Number(value)>=0)threshold.value=Number(value);
+}
 const samples = computed(() => data.value?.concentration.C[frameIndex.value]);
 const inspection = computed(() => data.value && selected.value !== null
   ? readHydroCell(data.value.geometry, data.value.concentration, selected.value, frameIndex.value) : null);
@@ -72,6 +81,7 @@ async function chooseRun() {
       const max = validated.concentration.C.reduce((peak, row) => row.reduce((value, c) => Math.max(value,c),peak),0);
       data.value = { ...validated, geometry, colorMax: max || 1 };
       selected.value = null;
+      resetClip();
       frameIndex.value = 0;
     }
   } catch (cause) {
@@ -128,6 +138,7 @@ onUnmounted(() => requests.cancel());
         <div class="hydro-model">
           <HydroViewport :key="data.status.run_id" :geometry="data.geometry" :values="samples" :color-max="data.colorMax"
             :boundary-visible="boundaryVisible" :grid-visible="gridVisible" :color-visible="colorVisible" :selected="selected"
+            :iso-visible="isoVisible" :threshold="threshold" :clip="clip" :clip-y="clipY" :vertical-scale="verticalScale"
             @cell="selected=$event" @failure="error=$event"/>
           <div class="hydro-color-key" aria-label="Viridis 浓度色标">
             <span>0</span><i></i><span>{{data.colorMax.toPrecision(4)}} mg/L</span>
@@ -138,6 +149,14 @@ onUnmounted(() => requests.cancel());
           <label><input type="checkbox" v-model="boundaryVisible">含水层边界</label>
           <label><input type="checkbox" v-model="gridVisible">计算网格</label>
           <label><input type="checkbox" v-model="colorVisible">浓度着色</label>
+          <label><input type="checkbox" v-model="isoVisible">等值面</label>
+          <label>浓度阈值 (mg/L) <input type="number" aria-label="浓度阈值" min="0" step="any" :value="threshold" @change="setThreshold($event.target.value);$event.target.value=threshold"></label>
+          <small>阈值用于等值面显示</small>
+          <label><input type="checkbox" v-model="clip">裁切</label>
+          <label>裁切位置 (Y)<input type="range" aria-label="裁切位置" v-model.number="clipY" :disabled="!clip" :min="yLimits[0]" :max="yLimits[1]" step="0.1"></label>
+          <button type="button" :disabled="!clip" @click="resetClip">复位裁切</button>
+          <label><input type="checkbox" :checked="verticalScale===4" @change="verticalScale=$event.target.checked?4:1">垂向 ×4</label>
+          <p>Render World 垂向 ×{{verticalScale}}<template v-if="clip"> · 保留 Y ≤ {{clipY.toFixed(1)}} m</template></p>
           <h2>单元查询</h2>
           <select aria-label="计算单元" :value="selected??''" @change="selected=$event.target.value===''?null:Number($event.target.value)">
             <option value="">选择单元</option>
@@ -181,7 +200,7 @@ onUnmounted(() => requests.cancel());
 .hydro-model{position:relative;min-width:0;min-height:0}
 .hydro-inspector{overflow:auto;padding:14px;background:#182733;border-right:0;border-left:1px solid #344a52;color:#cadae0;font-size:12px;overflow-wrap:anywhere}
 .hydro-inspector h2{margin:12px 0 8px;font-size:14px;color:#e1eaeb}
-.hydro-inspector label{display:flex;align-items:center;gap:7px;padding:4px 0}
+.hydro-inspector input[type=number]{width:90px}.hydro-inspector input[type=range]{min-width:40px;flex:1}.hydro-inspector label{display:flex;align-items:center;gap:7px;padding:4px 0}
 .hydro-inspector dd{margin:0 0 7px;color:#def3f3}
 .hydro-inspector dt{color:#a0bec8}
 .hydro-color-key{position:absolute;left:12px;top:12px;background:#14222be8;padding:8px;border-radius:4px;font-size:11px;display:flex;align-items:center;gap:8px;pointer-events:none}
