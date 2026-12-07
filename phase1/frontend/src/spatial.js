@@ -77,3 +77,9 @@ export function replayGroups(groups,seconds) {
   });
 }
 export function modelDay(axis, seconds) { return axis.reference_model_day + seconds / 86400; }
+
+// Hydro Local to synthetic service display coordinates. Callers verify view_only placement.
+export function hydroDisplayXY([x, y], { rotation_rad, translation_m }) {
+  const c = Math.cos(rotation_rad), s = Math.sin(rotation_rad);
+  return [c * x - s * y + translation_m[0], s * x + c * y + translation_m[1]];
+}

@@ -205,6 +205,8 @@ function updateField() {
   filteredField.visible = props.fieldMode === 'filtered';
   rawField.material.opacity = props.isoVisible ? 0.25 : 0.88;
   rawField.material.depthWrite = !props.isoVisible;
+  filteredField.material.opacity = props.isoVisible ? 0.52 : 0.84;
+  filteredField.material.depthWrite = !props.isoVisible;
   writeRawColors();
   updateRegion();
   redraw();
@@ -257,8 +259,13 @@ function updateLayers() {
     outline.scale.copy(marker.scale).multiplyScalar(1.01);
   }
   if (wellMarker) {
-    wellMarker.visible = props.wellVisible && (!props.clip || props.well.local[1] <= props.clipY);
-    wellMarker.material.color.set(props.well.cellId === props.selected ? '#ffe29a' : '#92f2e9');
+    wellMarker.visible = Boolean(
+      props.well && props.wellVisible && (!props.clip || props.well.local[1] <= props.clipY),
+    );
+    if (props.well) {
+      wellMarker.position.fromArray(transform.toRender(props.well.local));
+      wellMarker.material.color.set(props.well.cellId === props.selected ? '#ffe29a' : '#92f2e9');
+    }
   }
   redraw();
 }
@@ -454,7 +461,6 @@ function createLayers(source) {
   };
   rawField = field('RawCellColor');
   filteredField = field('ThresholdedCells');
-  filteredField.material.opacity = 0.84;
   for (const [i, cell] of source.cells.entries()) {
     renderPosition(cell);
     rawField.setMatrixAt(i, marker.matrix);
@@ -621,6 +627,7 @@ watch(
     props.shellOpacity,
     props.gridVisible,
     props.wellVisible,
+    props.well,
     props.rulerVisible,
     props.selected,
   ],

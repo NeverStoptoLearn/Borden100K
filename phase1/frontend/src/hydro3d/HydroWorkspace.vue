@@ -4,6 +4,15 @@ import { identity, latestRequests, requestJSON } from '../sceneClient';
 import { loadHydroRun } from './hydroRun';
 import modelConfig from '../../../../borden3d_config.json';
 import HydroViewport from './HydroViewport.vue';
+import HydroSection from './HydroSection.vue';
+import { buildXZSection } from './section';
+import {
+  bindHydroLink,
+  hydroLinkHref,
+  makeHydroLink,
+  mapWellForHydro,
+  readHydroLink,
+} from './viewLink';
 import { buildHydroGeometry, readHydroCell } from './geometry';
 import { bindHydroWells } from './selection';
 import { loadVisualization } from './visualizationContract';
@@ -22,9 +31,28 @@ const presets = [
   { id: 'grid', label: '原始科学网格', field: 'raw', grid: true, iso: false, cut: false },
   { id: 'region', label: '污染区域视图', field: 'filtered', grid: false, iso: false, cut: false },
   { id: 'section', label: '剖切分析视图', field: 'raw', grid: true, iso: true, cut: true },
+  { id: 'combined', label: '综合污染场', field: 'filtered', grid: false, iso: true, cut: false },
 ];
 const preset = ref('plume');
 const viewport = ref(null);
+const sectionOpen = ref(false);
+const sectionY = ref(0);
+const sectionLimits = computed(
+  () =>
+    data.value?.geometry.cells.reduce(
+      ([min, max], { bounds }) => [Math.min(min, bounds[1]), Math.max(max, bounds[4])],
+      [Infinity, -Infinity],
+    ) ?? [0, 1],
+);
+const xzSection = computed(() =>
+  sectionOpen.value ? buildXZSection(data.value.geometry, samples.value, sectionY.value) : null,
+);
+function setSectionPosition(event) {
+  const value = Number(event.target.value);
+  if (event.target.value.trim() && Number.isFinite(value))
+    sectionY.value = Math.min(sectionLimits.value[1], Math.max(sectionLimits.value[0], value));
+  event.target.value = sectionY.value;
+}
 const boundaryVisible = ref(true),
   outlineVisible = ref(true);
 const topVisible = ref(true),
@@ -74,6 +102,7 @@ const cameraViews = [
   { id: 'side', label: '侧视' },
 ];
 function changePreset(option) {
+  sectionOpen.value = false;
   preset.value = option.id;
   fieldMode.value = option.field;
   gridVisible.value = option.grid;
@@ -184,6 +213,17 @@ const targetWell = computed(() =>
     : undefined,
 );
 const selectedWells = computed(() => data.value?.wells.wellsByCell.get(selected.value) ?? []);
+const renderedWell = computed(() =>
+  sceneId.value === 'synthetic_multiterrain_100k'
+    ? (selectedWells.value[0] ?? targetWell.value)
+    : undefined,
+);
+const mapReturn = computed(() => {
+  const replay = data.value;
+  if (!replay) return '/';
+  const wellId = selectedWells.value.find((well) => mapWellForHydro(replay, well.id))?.id ?? null;
+  return hydroLinkHref(makeHydroLink(replay, { wellId, day: time.value }), 'map');
+});
 const busy = ref(false);
 const error = ref('');
 const requests = latestRequests();
@@ -233,7 +273,7 @@ async function chooseScene(useLatest) {
   }
 }
 
-async function chooseRun() {
+async function chooseRun(link = null) {
   const tx = requests.begin();
   const id = runId.value;
   const expected = scene.value;
@@ -244,6 +284,7 @@ async function chooseRun() {
   try {
     const validated = await loadHydroRun(id, { signal: tx.signal, expectedScene: expected });
     if (!tx.current()) return;
+    const navigation = link ? bindHydroLink(link, validated) : null;
     const geometry = buildHydroGeometry(modelConfig, validated.profile, validated.concentration);
     const wells = bindHydroWells(validated, geometry);
     const publication = await loadVisualization(validated, geometry, { signal: tx.signal });
@@ -254,12 +295,14 @@ async function chooseRun() {
       );
       data.value = { ...validated, geometry, wells, publication, colorMax: max || 1 };
       orientation.value = 'iso';
-      selected.value = null;
+      selected.value = navigation?.well?.cellId ?? null;
       contour.value = null;
       regionCount.value = 0;
       resetRange();
       resetClip();
-      frameIndex.value = 0;
+      const [y0, y1] = sectionLimits.value;
+      sectionY.value = (y0 + y1) / 2;
+      frameIndex.value = navigation?.frameIndex ?? 0;
     }
   } catch (cause) {
     if (tx.current()) error.value = cause.message;
@@ -276,8 +319,27 @@ onMounted(async () => {
     if (catalog.catalog_version !== 'dual-scenes-v1') throw Error('无法识别场景目录');
     if (!tx.current()) return;
     scenes.value = catalog.scenes;
-    sceneId.value = sceneIds.value[0] ?? '';
-    await chooseScene(true);
+    const link = readHydroLink(location.search);
+    if (!link) {
+      sceneId.value = sceneIds.value[0] ?? '';
+      await chooseScene(true);
+      return;
+    }
+    const published = catalog.scenes.find(
+      (item) => item.scenario_id === link.sceneId && item.scenario_version === link.version,
+    );
+    if (published?.manifest_sha256 !== link.manifestSha)
+      throw Error('地图链接的场景版本或清单摘要不匹配');
+    sceneId.value = link.sceneId;
+    version.value = link.version;
+    await chooseScene(false);
+    if (sceneId.value !== link.sceneId || version.value !== link.version || runId.value) return;
+    if (!runs.value.some((run) => run.run_id === link.runId)) {
+      if (!error.value) error.value = '地图链接对应的成功运行不可用';
+      return;
+    }
+    runId.value = link.runId;
+    await chooseRun(link);
   } catch (cause) {
     if (tx.current()) {
       error.value = cause.message;
@@ -313,7 +375,7 @@ onUnmounted(() => requests.cancel());
         </label>
         <label
           >Run
-          <select v-model="runId" aria-label="成功运行" :title="runId" @change="chooseRun">
+          <select v-model="runId" aria-label="成功运行" :title="runId" @change="chooseRun()">
             <option value="">选择成功运行</option>
             <option v-for="run in runs" :key="run.run_id" :value="run.run_id">
               {{ run.run_id }}
@@ -321,7 +383,7 @@ onUnmounted(() => requests.cancel());
           </select>
         </label>
       </div>
-      <a href="/">返回地图</a>
+      <a :href="mapReturn">返回地图</a>
     </header>
 
     <section class="hydro-body" aria-label="三维科学工作区">
@@ -346,8 +408,54 @@ onUnmounted(() => requests.cancel());
             >
               {{ option.label }}
             </button>
+            <button
+              type="button"
+              class="hydro-section-toggle"
+              :aria-pressed="sectionOpen"
+              @click="sectionOpen = !sectionOpen"
+            >
+              定量 XZ 剖面
+            </button>
           </div>
-          <div class="hydro-model">
+          <div v-if="sectionOpen" class="hydro-section-controls">
+            <label
+              >剖面 Y (m)<input
+                type="number"
+                step="any"
+                aria-label="定量剖面 Y"
+                :min="sectionLimits[0]"
+                :max="sectionLimits[1]"
+                :value="sectionY"
+                @change="setSectionPosition"
+            /></label>
+            <input
+              type="range"
+              aria-label="定量剖面位置"
+              :min="sectionLimits[0]"
+              :max="sectionLimits[1]"
+              step="0.1"
+              v-model.number="sectionY"
+            />
+            <button
+              type="button"
+              :disabled="!inspection"
+              @click="sectionY = inspection.cell.center[1]"
+            >
+              对准选中单元
+            </button>
+          </div>
+          <div v-if="xzSection" class="hydro-model">
+            <HydroSection
+              :section="xzSection"
+              :display="display"
+              :model-day="time"
+              :selected="selected"
+              :mode="mapMode"
+              :manual="Boolean(manualRange)"
+              @cell="selected = $event"
+            />
+          </div>
+          <div v-show="!sectionOpen" class="hydro-model">
             <HydroViewport
               ref="viewport"
               :key="data.status.run_id"
@@ -369,7 +477,7 @@ onUnmounted(() => requests.cancel());
               :clip="clip"
               :clip-y="clipY"
               :vertical-scale="verticalScale"
-              :well="targetWell"
+              :well="renderedWell"
               :well-visible="wellVisible"
               :ruler-visible="rulerVisible"
               @region="regionCount = $event"
@@ -383,6 +491,9 @@ onUnmounted(() => requests.cancel());
               </p>
               <p>{{ activePreset.label }} · Model day {{ time }} · 垂向 ×{{ verticalScale }}</p>
               <p>{{ data.publication ? '已验证发布几何' : '历史运行 · 只读派生几何' }}</p>
+              <p v-if="data.sceneBinding.display.hydro_placement?.view_only">
+                地图位置为 view_only 展示映射
+              </p>
             </div>
             <div class="hydro-camera" role="group" aria-label="三维相机">
               <select
@@ -443,7 +554,7 @@ onUnmounted(() => requests.cancel());
           </div>
         </div>
         <aside class="hydro-inspector" aria-label="科学剖切控制">
-          <section class="inspector-group">
+          <section v-if="!sectionOpen" class="inspector-group">
             <h2>图层</h2>
             <div class="hydro-switches">
               <label><input type="checkbox" v-model="boundaryVisible" />含水层边界</label>
@@ -456,7 +567,7 @@ onUnmounted(() => requests.cancel());
                   :checked="fieldMode !== 'off'"
                   @change="
                     fieldMode = $event.target.checked
-                      ? preset === 'region'
+                      ? activePreset.field === 'filtered'
                         ? 'filtered'
                         : 'raw'
                       : 'off'
@@ -489,59 +600,61 @@ onUnmounted(() => requests.cancel());
           </section>
 
           <section class="inspector-group">
-            <h2>浓度与剖切</h2>
-            <label class="hydro-line"
-              >等值面阈值 <span class="unit">mg/L</span>
-              <input
-                type="number"
-                aria-label="浓度阈值"
-                min="0"
-                step="any"
-                :value="threshold"
-                @change="setNonnegative($event, threshold, (value) => (threshold = value))"
-              />
-            </label>
-            <details v-if="isoVisible && contour" class="hydro-subdetails contour-diagnostics">
-              <summary>
-                {{ contour.triangles ? contour.triangles + ' 个三角面' : '空等值面' }} · 提取信息
-              </summary>
-              <dl class="hydro-kv">
-                <dt>原生帧</dt>
-                <dd>#{{ frameIndex }} · {{ time }} d</dd>
-                <dt>阈值</dt>
-                <dd>{{ contour.threshold }} mg/L</dd>
-                <dt>有效插值域</dt>
-                <dd>{{ contour.validBlocks }} 个八邻点块</dd>
-                <dt>三角面 / 顶点</dt>
-                <dd>{{ contour.triangles }} / {{ contour.vertices }}</dd>
-                <dt>生成时间</dt>
-                <dd>{{ contour.milliseconds.toFixed(2) }} ms</dd>
-              </dl>
-            </details>
-            <label class="hydro-line"
-              >单元显示
-              <select aria-label="浓度单元显示" v-model="fieldMode">
-                <option value="off">关闭</option>
-                <option value="raw">全部有效单元</option>
-                <option value="filtered">按浓度阈值过滤</option>
-              </select>
-            </label>
-            <label v-if="fieldMode === 'filtered'" class="hydro-line"
-              >显示下限 <span class="unit">mg/L</span>
-              <input
-                type="number"
-                aria-label="单元过滤阈值"
-                min="0"
-                step="any"
-                :value="filterThreshold"
-                @change="
-                  setNonnegative($event, filterThreshold, (value) => (filterThreshold = value))
-                "
-              />
-            </label>
-            <p v-if="fieldMode === 'filtered'" class="hydro-note">
-              {{ regionCount }} 个有效单元满足条件
-            </p>
+            <h2>{{ sectionOpen ? '浓度色标' : '浓度与剖切' }}</h2>
+            <template v-if="!sectionOpen">
+              <label class="hydro-line"
+                >等值面阈值 <span class="unit">mg/L</span>
+                <input
+                  type="number"
+                  aria-label="浓度阈值"
+                  min="0"
+                  step="any"
+                  :value="threshold"
+                  @change="setNonnegative($event, threshold, (value) => (threshold = value))"
+                />
+              </label>
+              <details v-if="isoVisible && contour" class="hydro-subdetails contour-diagnostics">
+                <summary>
+                  {{ contour.triangles ? contour.triangles + ' 个三角面' : '空等值面' }} · 提取信息
+                </summary>
+                <dl class="hydro-kv">
+                  <dt>原生帧</dt>
+                  <dd>#{{ frameIndex }} · {{ time }} d</dd>
+                  <dt>阈值</dt>
+                  <dd>{{ contour.threshold }} mg/L</dd>
+                  <dt>有效插值域</dt>
+                  <dd>{{ contour.validBlocks }} 个八邻点块</dd>
+                  <dt>三角面 / 顶点</dt>
+                  <dd>{{ contour.triangles }} / {{ contour.vertices }}</dd>
+                  <dt>生成时间</dt>
+                  <dd>{{ contour.milliseconds.toFixed(2) }} ms</dd>
+                </dl>
+              </details>
+              <label class="hydro-line"
+                >单元显示
+                <select aria-label="浓度单元显示" v-model="fieldMode">
+                  <option value="off">关闭</option>
+                  <option value="raw">全部有效单元</option>
+                  <option value="filtered">按浓度阈值过滤</option>
+                </select>
+              </label>
+              <label v-if="fieldMode === 'filtered'" class="hydro-line"
+                >显示下限 <span class="unit">mg/L</span>
+                <input
+                  type="number"
+                  aria-label="单元过滤阈值"
+                  min="0"
+                  step="any"
+                  :value="filterThreshold"
+                  @change="
+                    setNonnegative($event, filterThreshold, (value) => (filterThreshold = value))
+                  "
+                />
+              </label>
+              <p v-if="fieldMode === 'filtered'" class="hydro-note">
+                {{ regionCount }} 个有效单元满足条件
+              </p>
+            </template>
             <details class="hydro-subdetails">
               <summary>色标与显示范围</summary>
               <label class="hydro-line"
@@ -591,7 +704,7 @@ onUnmounted(() => requests.cancel());
               </fieldset>
               <p class="hydro-note">颜色映射将微小负值显示为 0。查询与等值面使用原生浓度。</p>
             </details>
-            <div class="hydro-switches hydro-cut">
+            <div v-if="!sectionOpen" class="hydro-switches hydro-cut">
               <label><input type="checkbox" v-model="clip" />裁切</label>
               <label
                 ><input
@@ -601,7 +714,7 @@ onUnmounted(() => requests.cancel());
                 />垂向 ×4</label
               >
             </div>
-            <div v-if="clip">
+            <div v-if="!sectionOpen && clip">
               <label class="hydro-line"
                 >裁切位置 (Y)<input
                   type="range"
@@ -869,6 +982,31 @@ onUnmounted(() => requests.cancel());
   padding: 9px 13px;
   background: #101f2a;
   border-bottom: 1px solid var(--line);
+}
+.hydro-presets .hydro-section-toggle {
+  margin-left: auto;
+  border-color: var(--line);
+}
+.hydro-section-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 14px;
+  background: #10202b;
+  border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+.hydro-section-controls label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.hydro-section-controls input[type='number'] {
+  width: 132px;
+}
+.hydro-section-controls input[type='range'] {
+  flex: 1;
+  min-width: 90px;
 }
 .hydro-presets button {
   background: transparent;
