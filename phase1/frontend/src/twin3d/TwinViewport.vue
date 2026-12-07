@@ -6,7 +6,15 @@ import { fitHydroCamera } from '../hydro3d/camera';
 import { cellVisible } from '../hydro3d/displayScale';
 import { buildIsosurface } from '../hydro3d/isosurface';
 import { contourMesh } from '../hydro3d/renderMeshes';
-import { buildLinks, buildSubsurface, buildSurface, disposeScene, group } from './renderScene';
+import {
+  buildLinks,
+  buildSubsurface,
+  buildSurface,
+  disposeScene,
+  group,
+  pickEngineering,
+  updateEngineering,
+} from './renderScene';
 
 const props = defineProps({
   geometry: { type: Object, required: true },
@@ -26,10 +34,12 @@ const props = defineProps({
   isoVisible: { type: Boolean, default: true },
   wellsVisible: { type: Boolean, default: true },
   gridVisible: Boolean,
+  contoursVisible: Boolean,
+  groundAsset: { type: String, default: null },
   selected: { type: Number, default: null },
 });
 
-const emit = defineEmits(['select', 'metrics', 'failure']);
+const emit = defineEmits(['select', 'select-asset', 'metrics', 'failure']);
 const host = ref(null);
 const compass = ref(null);
 const labelLeaders = ref(null);
@@ -193,10 +203,12 @@ function draw() {
   const frameMs = performance.now() - started;
   const buffers = renderer.info.memory.geometries;
   const drawCalls = renderer.info.render.calls;
+  const renderTriangles = renderer.info.render.triangles;
   Object.assign(host.value.dataset, {
     frameMs: frameMs.toFixed(3),
     buffers: String(buffers),
     drawCalls: String(drawCalls),
+    renderTriangles: String(renderTriangles),
   });
   drawLabels();
   drawCompass();
@@ -207,6 +219,7 @@ function draw() {
     sceneBuildMs: setupMs,
     isoMs,
     triangles: triangles.value,
+    renderTriangles,
     regionCells: hydro.field.count,
   });
 }
@@ -266,7 +279,17 @@ function updateSelection() {
     surfacePoint?.material.color.set(chosen ? '#ffe39b' : '#8de0d7');
     connector?.material.color.set(chosen ? '#ffe39b' : '#80d6d4');
   }
+  styleEngineering();
   redraw();
+}
+
+function styleEngineering() {
+  if (!surface) return;
+  updateEngineering(surface.objects, {
+    xray: props.mode === 'xray',
+    selected: props.groundAsset,
+    wellsVisible: props.wellsVisible,
+  });
 }
 
 function arrange() {
@@ -315,6 +338,8 @@ function updateLayers() {
   if (surface) {
     const opacity = xray ? Math.min(props.surfaceOpacity, 0.18) : props.surfaceOpacity;
     surface.patch.material.opacity = props.mode === 'surface' ? opacity : Math.min(opacity, 0.82);
+    surface.contour.visible = props.contoursVisible;
+    styleEngineering();
   }
   for (const [index, face] of hydro.shell.entries()) {
     const opacity = xray ? Math.min(props.shellOpacity, 0.09) : props.shellOpacity;
@@ -345,6 +370,8 @@ function boundsFor(target) {
     if (!box.isEmpty()) return box.clone().applyMatrix4(hydroGroup.matrixWorld);
   }
   if (target === 'selection') {
+    const asset = surfaceMode.value && surface?.objects.get(props.groundAsset);
+    if (asset?.node.visible) bounds.union(new T.Box3().setFromObject(asset.node));
     const cell = hydro.cells.find((item) => item.id === props.selected);
     if (cell && hydroMode.value)
       bounds.union(cell.box.clone().applyMatrix4(hydroGroup.matrixWorld));
@@ -388,6 +415,8 @@ function fit(target = focus, orientation = view, preserve = true) {
   view = orientation;
   host.value.dataset.focus = target;
   host.value.dataset.view = orientation;
+  host.value.dataset.cameraPosition = JSON.stringify(camera.position.toArray());
+  host.value.dataset.cameraTarget = JSON.stringify(controls.target.toArray());
   redraw();
 }
 
@@ -406,6 +435,14 @@ function beginPick(event) {
   pointerStart = [event.clientX, event.clientY];
 }
 
+function pickWell(well) {
+  const asset = [...props.spatial.assets.values()].find(
+    (row) => row.asset_type === 'wellhead' && row.wellId === well.id,
+  );
+  if (asset) emit('select-asset', asset.asset_id);
+  else emit('select', well.cellId);
+}
+
 function pick(event) {
   const start = pointerStart;
   pointerStart = null;
@@ -422,22 +459,40 @@ function pick(event) {
   );
   raycaster.setFromCamera(pointer, camera);
   const visibleLinks = links.flatMap(({ well, surface: above, underground }) =>
-    [above, underground].filter((point) => point?.visible).map((point) => [well.cellId, point]),
+    [above, underground]
+      .filter((point) => point?.visible)
+      .map((point) => [well, point, point === above]),
   );
   let closest = Infinity;
   let hitId = null;
-  for (const [cellId, point] of visibleLinks) {
+  let wellHit = null;
+  for (const [well, point, above] of visibleLinks) {
     const hit = raycaster.intersectObject(point, false)[0];
     if (hit && hit.distance < closest) {
       closest = hit.distance;
-      hitId = cellId;
+      wellHit = { well, above };
     }
   }
-  if (hitId !== null) {
-    emit('select', hitId);
+  if (wellHit?.above) {
+    pickWell(wellHit.well);
+    return;
+  }
+  const asset = pickEngineering(
+    raycaster,
+    surface?.objects,
+    surfaceMode.value,
+    props.mode === 'surface',
+  );
+  if (asset) {
+    emit('select-asset', asset);
+    return;
+  }
+  if (wellHit) {
+    emit('select', wellHit.well.cellId);
     return;
   }
   if (!hydroMode.value) return;
+  closest = Infinity;
   inverse.copy(hydroGroup.matrixWorld).invert();
   localRay.copy(raycaster.ray).applyMatrix4(inverse);
   let fallbackDistance = Infinity;
@@ -505,7 +560,7 @@ watch(
   () => [props.values, props.display, props.threshold, props.filterThreshold, props.isoVisible],
   updateValues,
 );
-watch(() => props.selected, updateSelection);
+watch(() => [props.selected, props.groundAsset], updateSelection);
 watch(
   () => [
     props.surfaceOpacity,
@@ -516,6 +571,7 @@ watch(
     props.wellsVisible,
     props.isoVisible,
     props.gridVisible,
+    props.contoursVisible,
   ],
   updateLayers,
 );
@@ -555,6 +611,13 @@ onUnmounted(() => {
     :data-grid-cells="geometry.cells.length"
     :data-iso-triangles="isoVisible && hydroMode ? triangles : 0"
     :data-surface-visible="surfaceMode"
+    :data-engineering-visible="
+      surfaceMode
+        ? [...spatial.assets.values()].filter(
+            (row) => wellsVisible || row.asset_type !== 'wellhead',
+          ).length
+        : 0
+    "
     :data-subsurface-visible="hydroMode"
     :data-vertical-scale="verticalScale"
   >
@@ -574,7 +637,7 @@ onUnmounted(() => {
         hidden
         :aria-label="'地表井位 ' + well.id"
         :aria-pressed="selected === well.cellId"
-        @click="emit('select', well.cellId)"
+        @click="pickWell(well)"
       >
         {{ well.id }}
       </button>

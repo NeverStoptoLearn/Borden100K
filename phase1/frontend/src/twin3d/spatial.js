@@ -1,6 +1,7 @@
 import { dataBounds, elevationAt, surfaceTriangles } from '../mapGeometry';
 import { hydroDisplayXY } from '../spatial';
 import { makeHydroLink, mapWellForHydro } from '../hydro3d/viewLink';
+import { buildEngineeringAssets } from './assets/catalog';
 
 const point2 = (point) =>
   Array.isArray(point) && point.length === 2 && point.every(Number.isFinite);
@@ -158,6 +159,11 @@ function buildSurface(display, mappedBoundary, wells) {
     marginM,
     triangles,
     boundary,
+    atSurface,
+    projectLine(a, b) {
+      const clipped = clipLine(a.slice(0, 2), b.slice(0, 2), bounds);
+      return clipped ? drapeLine(clipped, grid, atSurface) : [];
+    },
     roads,
     taskLocations,
     wellPoints,
@@ -215,8 +221,12 @@ export function buildTwinSpatial(replay, geometry, hydroWells) {
   const bounds = surface?.bounds ?? dataBounds(geometry.boundary);
   const origin = [(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2];
   const hydroTopM = geometry.top;
+  const assets = surface
+    ? buildEngineeringAssets(display, surface, wells, replay.status)
+    : new Map();
   return {
     surface,
+    assets,
     wells: wells.map((well) => ({ ...well, surface: surface?.wellPoints.get(well.id) ?? null })),
     placement,
     origin,

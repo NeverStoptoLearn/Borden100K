@@ -1,6 +1,8 @@
 import * as T from 'three';
 import { createHydroTransform } from '../hydro3d/geometry';
 import { aquiferSurfaces, cellEdges } from '../hydro3d/renderMeshes';
+import { groundObject, terrainLayer } from './assets/groundRender';
+import { facilityObject } from './assets/facilities';
 
 export function group(parent, name) {
   const layer = new T.Group();
@@ -13,64 +15,70 @@ function geometry(points) {
   return new T.BufferGeometry().setAttribute('position', new T.Float32BufferAttribute(points, 3));
 }
 
-function lines(points, options, style = T.LineSegments) {
-  return new style(geometry(points), new T.LineBasicMaterial({ depthWrite: false, ...options }));
+export function buildSurface(root, spatial) {
+  if (!spatial.surface) return null;
+  const terrain = terrainLayer(root, spatial);
+  const roads = group(root, 'RoadGroup');
+  const assets = group(root, 'GroundEngineeringAssets');
+  const objects = new Map();
+  for (const record of spatial.assets.values()) {
+    const parent = ['road', 'bridge'].includes(record.asset_type) ? roads : assets;
+    const node = group(parent, record.asset_id);
+    const object =
+      groundObject(node, record, terrain.toWorld) ?? facilityObject(node, record, terrain.toWorld);
+    if (!object) continue;
+    const materials = [];
+    const meshes = [];
+    node.traverse((piece) => {
+      if (!piece.material || piece === object.highlight) return;
+      materials.push({ material: piece.material, opacity: piece.material.opacity });
+      if (piece.isMesh) {
+        piece.userData.assetId = record.asset_id;
+        meshes.push(piece);
+      }
+    });
+    objects.set(record.asset_id, { ...object, record, node, materials, meshes });
+  }
+  // Retain the terrain, road-center and source-marker framing of the previous
+  // workbench. Close-up framing uses the selected asset's complete mesh bounds.
+  const bounds = new T.Box3().setFromObject(terrain.patch);
+  for (const { segments } of spatial.surface.roads) {
+    for (const [x, y, z] of segments.flat()) {
+      bounds.expandByPoint(new T.Vector3(...terrain.toWorld([x, y, z + 0.7])));
+    }
+  }
+  const pad = new T.Vector3(3, 3, 3);
+  for (const task of spatial.surface.taskLocations) {
+    const point = new T.Vector3(...terrain.toWorld(task.point));
+    bounds.expandByPoint(point.clone().sub(pad));
+    bounds.expandByPoint(point.add(pad));
+  }
+  return { ...terrain, objects, bounds };
 }
 
-export function buildSurface(root, spatial) {
-  const source = spatial.surface;
-  if (!source) return null;
-  const position = (point) => spatial.surfaceToRender(point, 0);
-  const triangles = geometry(source.triangles.flatMap((triangle) => triangle.flatMap(position)));
-  triangles.computeVertexNormals();
-  const patch = new T.Mesh(
-    triangles,
-    new T.MeshStandardMaterial({
-      color: '#53757d',
-      roughness: 1,
-      side: T.DoubleSide,
-      transparent: true,
-      depthWrite: false,
-      forceSinglePass: true,
-    }),
-  );
-  patch.name = 'SurfacePatch';
-  patch.renderOrder = 5;
-  const edge = lines(
-    source.boundary.flatMap(position),
-    { color: '#99bfca', transparent: true, opacity: 0.78 },
-    T.Line,
-  );
-  edge.name = 'SurfaceBoundary';
-  edge.renderOrder = 7;
-  root.add(patch, edge);
-  const roads = group(root, 'ExistingRoadLines');
-  for (const { id, segments } of source.roads) {
-    const line = lines(
-      segments.flatMap((segment) =>
-        segment.flatMap((point) => {
-          const p = position(point);
-          p[1] += 0.7;
-          return p;
-        }),
-      ),
-      { color: '#cfdbbf', transparent: true, opacity: 0.83 },
-    );
-    line.userData.edgeId = id;
-    line.renderOrder = 8;
-    roads.add(line);
+export function updateEngineering(objects, { xray, wellsVisible, selected }) {
+  for (const [id, { node, materials, record, highlight }] of objects) {
+    node.visible = record.asset_type !== 'wellhead' || wellsVisible;
+    const active = id === selected;
+    if (highlight) highlight.visible = active;
+    for (const { material, opacity } of materials) {
+      const region = ['city', 'river'].includes(record.asset_type);
+      material.opacity = region
+        ? opacity * (xray ? 0.12 : 0.28)
+        : opacity * (xray ? (active ? 0.55 : 0.35) : 1);
+      if (material.emissive) material.emissive.setHex(active ? 0x6b4b15 : 0x000000);
+    }
   }
-  const tasks = group(root, 'ExistingTaskSites');
-  for (const { id, point } of source.taskLocations) {
-    const marker = new T.Mesh(
-      new T.OctahedronGeometry(3),
-      new T.MeshBasicMaterial({ color: '#a8c6df' }),
-    );
-    marker.userData.taskId = id;
-    marker.position.fromArray(position(point));
-    tasks.add(marker);
-  }
-  return { patch, bounds: new T.Box3().setFromObject(root) };
+}
+
+export function pickEngineering(raycaster, objects, visible, includeRegions) {
+  if (!visible) return null;
+  const meshes = [...objects.values()].flatMap(({ node, meshes, record }) =>
+    node.visible && (includeRegions || !['city', 'river'].includes(record.asset_type))
+      ? meshes
+      : [],
+  );
+  return raycaster.intersectObjects(meshes, false)[0]?.object.userData.assetId ?? null;
 }
 
 export function buildSubsurface(root, source) {
