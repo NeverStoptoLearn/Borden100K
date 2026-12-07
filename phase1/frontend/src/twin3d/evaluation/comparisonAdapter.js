@@ -14,6 +14,7 @@ import { requireProof, sameRecord, uniqueBy, finiteXY } from '../adapters/identi
 import { verifyResearchPlacement } from '../adapters/researchPlacement';
 import { buildResearchSpatial } from '../spatial';
 import { alignCells, alignWater, latestAt, nativeClock } from './comparisonContract';
+import { controlVolume } from './evaluationMetrics';
 
 const artifactHashes = {
   baseline: '2806fb2feecd4f74392934c432057b15584fabbae8cca6c35902ba8e9e1d1072',
@@ -107,6 +108,44 @@ function proveClock(native, index, context) {
     '原生时间与已发布的 48 小时采样索引不一致',
   );
   return clock;
+}
+
+function proveControl(record, business, context) {
+  const cells = new Map(business.map(({ assignment, event }) => [assignment.cell_id, event]));
+  const coverage = new Map([...cells.keys()].map((id) => [id, 0]));
+  requireProof(
+    cells.size === business.length && Array.isArray(record.pump_schedule),
+    '任务与科学泵控单元不唯一',
+  );
+  let previousEnd = 0;
+  for (const period of record.pump_schedule) {
+    const seconds = (day) => Math.round((day - context.referenceDay) * 86400 * 1e6) / 1e6;
+    const start = seconds(period.start_day);
+    const end = seconds(period.end_day);
+    requireProof(
+      start >= previousEnd && end > start && end <= context.horizon,
+      '科学泵控区间重叠或越界',
+    );
+    previousEnd = end;
+    const pumps = new Map(period.pumps.map((row) => [row.cell, row]));
+    requireProof(pumps.size === period.pumps.length && pumps.size > 0, '科学泵控单元重复或缺失');
+    for (const [id, { rate }] of pumps) {
+      const event = cells.get(id);
+      requireProof(
+        event &&
+          rate === event.extraction_rate_m3_day &&
+          start >= event.pump_start_s &&
+          end <= event.pump_stop_s,
+        '原生科学泵控与已接受任务时间线不一致',
+      );
+      coverage.set(id, coverage.get(id) + end - start);
+    }
+  }
+  requireProof(
+    [...cells].every(([id, event]) => Math.abs(coverage.get(id) - event.pump_duration_s) < 1e-6) &&
+      Math.abs(record.costs.pumped_water_m3 - controlVolume(business, context.horizon)) < 1e-8,
+    '科学泵控时长或归档计划抽水量不可核对',
+  );
 }
 
 export async function loadEvaluationArchive(options = {}) {
@@ -214,6 +253,7 @@ export async function loadEvaluationArchive(options = {}) {
           '治理方案与基线的孔隙水体积或事件初始状态不一致',
         );
         const business = bindResearchObjects(record, snapshot, roads);
+        proveControl(record, business, context);
         const placement = verifyResearchPlacement(
           display,
           snapshot,

@@ -8,6 +8,16 @@ import { replayClock } from '../replay/researchPlayback';
 import { replayEvents, taskAtFrame } from '../replay/replayEvents';
 import { loadEvaluationArchive, readEvaluationFrame } from './comparisonAdapter';
 import { buildPair } from './comparisonContract';
+import EvaluationCharts from './EvaluationCharts.vue';
+import SolutionTable from './SolutionTable.vue';
+import {
+  comparisonSeries,
+  concentrationFloor,
+  relativeReduction,
+  sourceResources,
+  wellSeries,
+} from './evaluationMetrics';
+import { downloadEvaluation, evaluationCsv, evaluationReport } from './exportEvaluation';
 
 const props = defineProps({ search: { type: String, default: '' }, fromTwin: Boolean });
 const archive = shallowRef(null);
@@ -23,6 +33,8 @@ const isoEnabled = ref(true);
 const surface = ref(true);
 const selected = ref(null);
 const range = ref(null);
+const analysisVisible = ref(false);
+const threshold = ref(250);
 const instances = new Map();
 const drawInfo = shallowRef({});
 const txs = latestRequests();
@@ -146,6 +158,37 @@ const taskStates = computed(() =>
       )
     : [],
 );
+const series = computed(() => {
+  if (!pair.value) return { rows: [], byDay: new Map(), computeMs: 0 };
+  const started = performance.now();
+  const rows = comparisonSeries(pair.value, archive.value.volumes, threshold.value);
+  return {
+    rows,
+    byDay: new Map(rows.map((row) => [row.day, row])),
+    computeMs: performance.now() - started,
+  };
+});
+const stats = computed(() => series.value.byDay.get(common.value?.day));
+const wells = computed(() =>
+  cell.value && pair.value ? wellSeries(pair.value, cell.value.arrayIndex) : [],
+);
+const cellLabel = computed(() => {
+  const well = wellRows.value.find((row) => row.cell_id === selected.value);
+  return (well ? well.well_id + ' · ' : '') + 'cell ' + selected.value;
+});
+const resources = computed(
+  () =>
+    frame.value && sourceResources(pair.value.right, horizon.value, frame.value.acceptedSeconds),
+);
+const relative = computed(() =>
+  cell.value && values.value
+    ? relativeReduction(
+        values.value.reference[cell.value.arrayIndex],
+        values.value.difference[cell.value.arrayIndex],
+        concentrationFloor,
+      )
+    : null,
+);
 
 async function selectPair(leftId, rightId, seconds = frame.value?.acceptedSeconds ?? 0) {
   const source = archive.value;
@@ -222,6 +265,7 @@ function alignView() {
   }
 }
 async function chooseMode(id) {
+  analysisVisible.value = false;
   drawInfo.value = {};
   mode.value = id;
   await nextTick();
@@ -238,6 +282,39 @@ function returnToReplay(event) {
   if (!props.fromTwin) return;
   event.preventDefault();
   history.back();
+}
+function exportActive(type) {
+  const report = evaluationReport({
+    archive: archive.value,
+    pair: pair.value,
+    frame: frame.value,
+    requested: replay.value.requested,
+    stats: stats.value,
+    threshold: threshold.value,
+    series: series.value.rows,
+    wells: wells.value,
+  });
+  const file =
+    pair.value.left.provenance.id +
+    '-' +
+    pair.value.right.provenance.id +
+    '-' +
+    common.value.seconds;
+  if (type === 'json')
+    downloadEvaluation(JSON.stringify(report, null, 2) + '\n', file + '.json', 'application/json');
+  else downloadEvaluation(evaluationCsv(report), file + '.csv', 'text/csv;charset=utf-8');
+}
+function validThreshold(event, cutoff) {
+  const entered = event.target.valueAsNumber;
+  if (Number.isFinite(entered) && entered >= 0) {
+    if (cutoff) threshold.value = entered;
+    else iso.value = entered;
+  }
+  event.target.value = cutoff ? threshold.value : iso.value;
+}
+async function selectFromTable(id) {
+  if (id !== pair.value.right.provenance.id) await selectPair(pair.value.left.provenance.id, id);
+  if (!error.value) await chooseMode('dual');
 }
 </script>
 
@@ -318,8 +395,17 @@ function returnToReplay(event) {
           </select>
         </label>
         <label><input v-model="surface" type="checkbox" /> 治理地面</label>
+        <button
+          type="button"
+          :aria-pressed="analysisVisible"
+          @click="analysisVisible ? chooseMode(mode) : (analysisVisible = true)"
+        >
+          指标与曲线
+        </button>
+        <button type="button" @click="exportActive('csv')">导出 CSV</button>
+        <button type="button" @click="exportActive('json')">导出 JSON</button>
       </div>
-      <div class="evaluation-body">
+      <div v-if="!analysisVisible" class="evaluation-body">
         <div class="evaluation-scenes" :class="{ dual: panels.length === 2 }">
           <section
             v-for="panel in panels"
@@ -351,6 +437,7 @@ function returnToReplay(event) {
             <div class="evaluation-scene-label">
               <strong>{{ panel.title }}</strong
               ><span>共同原生采样 {{ common.seconds }} s</span>
+              <span v-if="panel.canvasMode === 'combined'">UTM 17N · 地面展示映射</span>
             </div>
             <div class="evaluation-scale">
               <div>
@@ -387,10 +474,10 @@ function returnToReplay(event) {
               >井位
               <select
                 aria-label="比较井位"
-                :value="selected"
+                :value="wellRows.some((row) => row.cell_id === selected) ? selected : ''"
                 @change="selected = Number($event.target.value)"
               >
-                <option :value="selected" disabled>选择关联井</option>
+                <option value="" disabled>选择关联井</option>
                 <option v-for="row in wellRows" :key="row.well_id" :value="row.cell_id">
                   {{ row.well_id }} · {{ row.cell_id }}
                 </option>
@@ -414,6 +501,10 @@ function returnToReplay(event) {
               <dd>{{ number(values.treated[cell.arrayIndex]) }}</dd>
               <dt>ΔC (mg/L)</dt>
               <dd>{{ number(values.difference[cell.arrayIndex]) }}</dd>
+              <dt>相对削减</dt>
+              <dd>
+                {{ relative === null ? '不可定义（参考 ≤ 1e-7 mg/L）' : number(relative) + ' %' }}
+              </dd>
             </dl>
             <label v-if="mode === 'difference'"
               >对称色标 ± mg/L
@@ -431,14 +522,98 @@ function returnToReplay(event) {
             <label v-else
               >共同等值阈值 (mg/L)
               <input
-                v-model.number="iso"
+                :value="iso"
                 type="number"
                 min="0"
                 step="any"
                 aria-label="共同等值阈值"
+                @change="validThreshold($event, false)"
               />
               <input v-model="isoEnabled" type="checkbox" aria-label="等值面可见" />
             </label>
+          </section>
+          <section v-if="stats" aria-label="定量指标">
+            <h2>共同帧指标</h2>
+            <label
+              >研究阈值 (mg/L)
+              <input
+                :value="threshold"
+                type="number"
+                min="0"
+                step="any"
+                aria-label="研究评价阈值"
+                @change="validThreshold($event, true)"
+              />
+            </label>
+            <dl
+              class="evaluation-numbers"
+              :data-mass-reference="stats.reference.dissolved_mass_kg"
+              :data-mass-treated="stats.treated.dissolved_mass_kg"
+              :data-volume-reference="stats.reference.domain_above_m3"
+              :data-volume-treated="stats.treated.domain_above_m3"
+            >
+              <dt>参考 / 治理质量</dt>
+              <dd>
+                {{ number(stats.reference.dissolved_mass_kg, 3) }} /
+                {{ number(stats.treated.dissolved_mass_kg, 3) }} kg
+              </dd>
+              <dt>质量削减</dt>
+              <dd>
+                {{ number(stats.mass_reduction_kg) }} kg ·
+                {{
+                  stats.mass_reduction_percent === null
+                    ? '不可定义'
+                    : number(stats.mass_reduction_percent) + '%'
+                }}
+              </dd>
+              <dt>计算域体积</dt>
+              <dd>
+                {{ number(stats.reference.domain_above_m3, 2) }} /
+                {{ number(stats.treated.domain_above_m3, 2) }} m³
+              </dd>
+              <dt>孔隙水体积</dt>
+              <dd>
+                {{ number(stats.reference.pore_water_above_m3, 2) }} /
+                {{ number(stats.treated.pore_water_above_m3, 2) }} m³
+              </dd>
+              <dt>超阈值单元</dt>
+              <dd>{{ stats.reference.cells_above }} / {{ stats.treated.cells_above }}</dd>
+            </dl>
+          </section>
+          <section v-if="resources" aria-label="资源与控制">
+            <h2>治理方案 · 资源与控制</h2>
+            <dl class="evaluation-numbers">
+              <dt>车辆 / 任务 / 井</dt>
+              <dd>
+                {{ resources.vehicle_ids.length }} / {{ resources.task_ids.length }} /
+                {{ resources.well_ids.length }}
+              </dd>
+              <dt>队伍 / 设备</dt>
+              <dd>{{ resources.crew_ids.length }} / {{ resources.equipment_ids.length }}</dd>
+              <dt>实际行驶里程</dt>
+              <dd>
+                {{
+                  resources.actual_distance_m === null
+                    ? '未提供'
+                    : number(resources.actual_distance_m / 1000, 4) + ' km'
+                }}
+              </dd>
+              <dt>实际调度完成</dt>
+              <dd>{{ number(resources.archived_deployment_s, 2) }} s</dd>
+              <dt>控制抽水量</dt>
+              <dd>
+                {{ number(resources.accumulated_control_m3, 4) }} /
+                {{ number(resources.planned_control_m3, 4) }} m³
+              </dd>
+              <dt>归档成本</dt>
+              <dd>
+                {{
+                  resources.archived_cost_cny === null
+                    ? '未提供'
+                    : number(resources.archived_cost_cny, 2) + ' CNY'
+                }}
+              </dd>
+            </dl>
           </section>
           <section>
             <h2>科学来源</h2>
@@ -449,12 +624,13 @@ function returnToReplay(event) {
                 {{ label(item.provenance.id) }} <code>{{ item.provenance.npz_sha256 }}</code>
               </p>
               <p v-for="[id, reason] in archive.excluded" :key="id">{{ id }} · {{ reason }}</p>
-              <pre>{{
+              <pre aria-label="评价性能计数">{{
                 JSON.stringify(
                   {
                     archiveMs: archive.loadMs,
                     differenceMs: pair.differenceMs,
                     switchMs: comparison.switchMs,
+                    metricsMs: series.computeMs,
                     drawInfo,
                   },
                   null,
@@ -465,7 +641,52 @@ function returnToReplay(event) {
           </section>
         </aside>
       </div>
+      <div v-else class="evaluation-analysis">
+        <div class="analysis-summary">
+          <label
+            >研究阈值 (mg/L)
+            <input
+              :value="threshold"
+              type="number"
+              min="0"
+              step="any"
+              aria-label="研究评价阈值"
+              @change="validThreshold($event, true)"
+            />
+          </label>
+          <label
+            >井位或单元
+            <select v-model.number="selected" aria-label="曲线单元">
+              <option v-for="row in archive.geometry.cells" :key="row.id" :value="row.id">
+                {{ wellRows.find((well) => well.cell_id === row.id)?.well_id ?? 'cell' }} ·
+                {{ row.id }}
+              </option>
+            </select>
+          </label>
+          <span>垂线为共同原生帧 · 折线连接离散的原生采样点</span>
+        </div>
+        <EvaluationCharts
+          v-if="wells.length"
+          :rows="series.rows"
+          :wells="wells"
+          :cell-label="cellLabel"
+          :current="common.seconds"
+          :horizon="horizon"
+          :reference="label(pair.left.provenance.id)"
+          :treated="label(pair.right.provenance.id)"
+          :threshold="threshold"
+          :tasks="tasks"
+        />
+        <SolutionTable
+          :solutions="archive.solutions"
+          :excluded="archive.excluded"
+          :current="pair.right.provenance.id"
+          :reference="pair.left.provenance.id"
+          @select="selectFromTable"
+        />
+      </div>
       <ReplayTimeline
+        :inert="pending"
         :state="replay"
         :events="events"
         :native-times="nativeTimes"
@@ -646,6 +867,20 @@ function returnToReplay(event) {
 }
 .evaluation-inspector pre {
   white-space: pre-wrap;
+}
+.evaluation-analysis {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px 15px;
+}
+.analysis-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 9px 15px;
+  margin-bottom: 10px;
+  color: #b6d1d5;
 }
 .evaluation-numbers {
   display: grid;
