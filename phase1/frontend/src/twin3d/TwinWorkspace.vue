@@ -1,0 +1,826 @@
+<script setup>
+import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue';
+import modelConfig from '../../../../borden3d_config.json';
+import TwinViewport from './TwinViewport.vue';
+import { buildTwinSpatial } from './spatial';
+import { createDisplayScale } from '../hydro3d/displayScale';
+import { buildHydroGeometry, readHydroCell } from '../hydro3d/geometry';
+import { loadHydroRun } from '../hydro3d/hydroRun';
+import { bindHydroWells } from '../hydro3d/selection';
+import {
+  bindHydroLink,
+  hydroLinkHref,
+  makeHydroLink,
+  mapWellForHydro,
+  readHydroLink,
+} from '../hydro3d/viewLink';
+import { loadVisualization } from '../hydro3d/visualizationContract';
+import { defaultReplayRun, modeLabel } from '../runSelection';
+import { identity, latestRequests, requestJSON } from '../sceneClient';
+
+const props = defineProps({ search: { type: String, default: '' }, from: String });
+const requests = latestRequests();
+const scenes = ref([]);
+const sceneId = ref('');
+const version = ref(0);
+const runId = ref('');
+const runs = ref([]);
+const run = shallowRef(null);
+const frameIndex = ref(0);
+const selected = ref(null);
+const busy = ref(false);
+const error = ref('');
+const viewport = ref(null);
+const mode = ref('combined');
+const orientation = ref('iso');
+const surfaceOpacity = ref(0.45);
+const shellOpacity = ref(0.13);
+const threshold = ref(1);
+const filterThreshold = ref(1);
+const verticalScale = ref(1);
+const separation = ref(160);
+const surfaceVisible = ref(true);
+const subsurfaceVisible = ref(true);
+const concentrationVisible = ref(true);
+const isoVisible = ref(true);
+const wellsVisible = ref(true);
+const gridVisible = ref(false);
+const loadMilliseconds = ref(0);
+const renderMetrics = shallowRef(null);
+const views = [
+  { id: 'surface', label: '地上' },
+  { id: 'combined', label: '综合' },
+  { id: 'subsurface', label: '地下' },
+  { id: 'xray', label: 'X-Ray' },
+  { id: 'layered', label: '分层' },
+];
+const cameraViews = [
+  { id: 'iso', label: '等轴测' },
+  { id: 'top', label: '顶视' },
+  { id: 'front', label: '正视' },
+  { id: 'side', label: '侧视' },
+];
+const focusTargets = [
+  { id: 'scene', label: '全景' },
+  { id: 'surface', label: '地表' },
+  { id: 'domain', label: '含水层' },
+  { id: 'region', label: '污染区' },
+  { id: 'selection', label: '选中对象' },
+];
+const ids = computed(() => [...new Set(scenes.value.map((row) => row.scenario_id))]);
+const versions = computed(() =>
+  scenes.value
+    .filter((row) => row.scenario_id === sceneId.value)
+    .sort((a, b) => b.scenario_version - a.scenario_version),
+);
+const day = computed(() => run.value?.concentration.times_day[frameIndex.value]);
+const values = computed(() => run.value?.concentration.C[frameIndex.value]);
+const label = (id) => (id === 'synthetic_multiterrain_100k' ? '多地形合成场景' : 'Borden 参考场景');
+const cell = computed(() =>
+  run.value && selected.value !== null
+    ? readHydroCell(run.value.geometry, run.value.concentration, selected.value, frameIndex.value)
+    : null,
+);
+const linkedWells = computed(() => run.value?.wells.wellsByCell.get(selected.value) ?? []);
+const linkedSurface = computed(
+  () =>
+    run.value?.spatial.wells.filter((well) => well.cellId === selected.value && well.surface) ?? [],
+);
+const display = computed(() =>
+  createDisplayScale({ min: 0, max: run.value?.colorMax ?? 1, mode: 'log' }),
+);
+const relativeDay = computed(() =>
+  run.value ? day.value - run.value.axis.reference_model_day : 0,
+);
+const format = (value) =>
+  Number(value).toLocaleString('en-US', { useGrouping: false, maximumFractionDigits: 4 });
+const hydroHref = computed(() => {
+  if (!run.value) return '/?view=hydro3d';
+  const wellId = linkedWells.value.find((well) => mapWellForHydro(run.value, well.id))?.id ?? null;
+  return hydroLinkHref(makeHydroLink(run.value, { wellId, day: day.value }));
+});
+
+function chooseCell(id) {
+  if (id === null || run.value?.geometry.cellsById.has(id)) selected.value = id;
+}
+function resetCamera() {
+  orientation.value = 'iso';
+  viewport.value?.reset();
+}
+function goFrame(index) {
+  if (Number.isInteger(index) && index >= 0 && index < run.value?.concentration.times_day.length)
+    frameIndex.value = index;
+}
+function setSeparation(value) {
+  if (Number.isFinite(value)) separation.value = Math.max(0, Math.min(600, value));
+}
+function changeThreshold(event, target) {
+  const value = event.target.valueAsNumber;
+  if (Number.isFinite(value) && value >= 0) target.value = value;
+  event.target.value = target.value;
+}
+const setIsoThreshold = (event) => changeThreshold(event, threshold);
+const setFilterThreshold = (event) => changeThreshold(event, filterThreshold);
+
+async function selectRun(link = null) {
+  const tx = requests.begin();
+  const id = runId.value;
+  const scene = versions.value.find((row) => row.scenario_version === version.value);
+  busy.value = Boolean(id);
+  error.value = '';
+  run.value = null;
+  selected.value = null;
+  renderMetrics.value = null;
+  if (!id || !scene) return;
+  const started = performance.now();
+  try {
+    const replay = await loadHydroRun(id, { signal: tx.signal, expectedScene: scene });
+    if (!tx.current()) return;
+    const navigation = link ? bindHydroLink(link, replay) : null;
+    const geometry = buildHydroGeometry(modelConfig, replay.profile, replay.concentration);
+    const wells = bindHydroWells(replay, geometry);
+    const publication = await loadVisualization(replay, geometry, { signal: tx.signal });
+    if (!tx.current()) return;
+    const spatial = buildTwinSpatial(replay, geometry, wells);
+    const colorMax = replay.concentration.C.reduce(
+      (previous, row) => row.reduce((maximum, value) => Math.max(maximum, value), previous),
+      0,
+    );
+    frameIndex.value =
+      navigation?.frameIndex ??
+      Math.max(
+        0,
+        replay.concentration.times_day.findLastIndex(
+          (time) => time <= replay.axis.reference_model_day,
+        ),
+      );
+    selected.value = navigation?.well?.cellId ?? null;
+    mode.value = spatial.surface ? 'combined' : 'subsurface';
+    orientation.value = 'iso';
+    run.value = { ...replay, geometry, wells, publication, spatial, colorMax: colorMax || 1 };
+    loadMilliseconds.value = performance.now() - started;
+  } catch (cause) {
+    if (tx.current()) error.value = cause.message;
+  } finally {
+    if (tx.current()) busy.value = false;
+  }
+}
+
+async function selectScene(latest = false, link = null) {
+  const tx = requests.begin();
+  if (latest) version.value = versions.value[0]?.scenario_version ?? 0;
+  const scene = versions.value.find((row) => row.scenario_version === version.value);
+  const params = new URLSearchParams({
+    scenario_id: sceneId.value,
+    scenario_version: version.value,
+  });
+  run.value = null;
+  runId.value = '';
+  runs.value = [];
+  error.value = '';
+  busy.value = Boolean(scene);
+  if (!scene) return;
+  try {
+    const result = await requestJSON('/api/v1/runs?' + params, { signal: tx.signal });
+    if (!tx.current()) return;
+    for (const row of result.runs) identity(row, scene);
+    runs.value = result.runs.filter((row) => row.status === 'succeeded');
+    if (link && !runs.value.some((row) => row.run_id === link.runId))
+      throw Error('跨视图链接的成功运行不可用');
+    runId.value = link?.runId ?? defaultReplayRun(runs.value)?.run_id ?? '';
+    await selectRun(link);
+  } catch (cause) {
+    if (tx.current()) error.value = cause.message;
+  } finally {
+    if (tx.current()) busy.value = false;
+  }
+}
+
+onMounted(async () => {
+  const tx = requests.begin();
+  busy.value = true;
+  try {
+    const link = readHydroLink(props.search);
+    const catalog = await requestJSON('/api/v1/scene-catalog', { signal: tx.signal });
+    if (!tx.current()) return;
+    if (catalog.catalog_version !== 'dual-scenes-v1') throw Error('无法识别场景目录');
+    scenes.value = catalog.scenes;
+    if (
+      link &&
+      !catalog.scenes.some(
+        (row) =>
+          row.scenario_id === link.sceneId &&
+          row.scenario_version === link.version &&
+          row.manifest_sha256 === link.manifestSha,
+      )
+    )
+      throw Error('跨视图场景版本或来源 SHA256 不匹配');
+    sceneId.value = link?.sceneId ?? 'synthetic_multiterrain_100k';
+    if (link) version.value = link.version;
+    await selectScene(!link, link);
+  } catch (cause) {
+    if (tx.current()) error.value = cause.message;
+  } finally {
+    if (tx.current()) busy.value = false;
+  }
+});
+onUnmounted(() => requests.cancel());
+
+function back() {
+  history.back();
+}
+</script>
+
+<template>
+  <div class="twin-workspace" aria-label="Borden100K 综合三维工作台">
+    <header class="twin-header">
+      <strong>Borden100K <span>综合三维</span></strong>
+      <label
+        >场景
+        <select v-model="sceneId" aria-label="综合场景" @change="selectScene(true)">
+          <option v-for="id in ids" :key="id" :value="id">{{ label(id) }}</option>
+        </select>
+      </label>
+      <label
+        >版本
+        <select v-model.number="version" aria-label="综合场景版本" @change="selectScene()">
+          <option v-for="row in versions" :key="row.scenario_version" :value="row.scenario_version">
+            v{{ row.scenario_version }}
+          </option>
+        </select>
+      </label>
+      <label
+        >Run
+        <select v-model="runId" aria-label="综合成功运行" @change="selectRun()">
+          <option value="">选择成功运行</option>
+          <option v-for="row in runs" :key="row.run_id" :value="row.run_id" :title="row.run_id">
+            {{ row.run_id.slice(0, 8) }} · {{ modeLabel(row) }}
+          </option>
+        </select>
+      </label>
+      <nav aria-label="工作台导航">
+        <button v-if="from" type="button" @click="back">
+          返回{{ from === 'hydro' ? '地下科学' : '地图' }}
+        </button>
+        <a v-if="from !== 'map'" href="/">区域地图</a>
+        <a :href="hydroHref">{{ from === 'hydro' ? '同步帧到地下科学' : '地下科学' }}</a>
+      </nav>
+    </header>
+    <p v-if="error" class="twin-status" role="alert">{{ error }}</p>
+    <p v-else-if="busy" class="twin-status" role="status">正在校验运行与原生浓度…</p>
+    <p v-else-if="!run" class="twin-status">请选择带原生浓度的成功运行。</p>
+    <template v-else>
+      <div class="twin-tools">
+        <div class="twin-modes" role="group" aria-label="综合观察模式">
+          <button
+            v-for="view in views"
+            :key="view.id"
+            type="button"
+            :aria-pressed="mode === view.id"
+            :disabled="!run.spatial.surface && view.id !== 'subsurface'"
+            @click="mode = view.id"
+          >
+            {{ view.label }}
+          </button>
+        </div>
+        <div class="twin-camera" role="group" aria-label="综合三维相机">
+          <label class="screen-reader" for="twin-orientation">综合标准视角</label>
+          <select
+            id="twin-orientation"
+            v-model="orientation"
+            @change="viewport?.orient(orientation)"
+          >
+            <option v-for="view in cameraViews" :key="view.id" :value="view.id">
+              {{ view.label }}
+            </option>
+          </select>
+          <button
+            v-for="target in focusTargets"
+            :key="target.id"
+            type="button"
+            :disabled="
+              (target.id === 'surface' && !run.spatial.surface) ||
+              (target.id === 'selection' && !cell)
+            "
+            @click="viewport?.fit(target.id)"
+          >
+            聚焦{{ target.label }}
+          </button>
+          <button type="button" @click="resetCamera">复位</button>
+        </div>
+      </div>
+      <div class="twin-layout">
+        <section class="twin-stage" aria-label="地上地下统一三维场景">
+          <TwinViewport
+            ref="viewport"
+            :key="runId"
+            :geometry="run.geometry"
+            :spatial="run.spatial"
+            :values="values"
+            :display="display"
+            :mode="mode"
+            :surface-opacity="surfaceOpacity"
+            :shell-opacity="shellOpacity"
+            :vertical-scale="verticalScale"
+            :separation="separation"
+            :surface-visible="surfaceVisible"
+            :subsurface-visible="subsurfaceVisible"
+            :concentration-visible="concentrationVisible"
+            :iso-visible="isoVisible"
+            :wells-visible="wellsVisible"
+            :grid-visible="gridVisible"
+            :threshold="threshold"
+            :filter-threshold="filterThreshold"
+            :selected="selected"
+            @select="chooseCell"
+            @metrics="renderMetrics = $event"
+            @failure="error = $event"
+          />
+          <div class="twin-context">
+            <strong>{{ label(sceneId) }} · v{{ version }}</strong>
+            <span>{{
+              run.spatial.surface
+                ? 'Synthetic · view_only · ' + run.spatial.georeferenceStatus
+                : 'Hydro Local · 独立地下视图'
+            }}</span>
+            <span>{{ run.profile }} · {{ run.geometry.cells.length }} 个有效单元</span>
+          </div>
+          <div
+            v-if="mode !== 'surface' && subsurfaceVisible && (concentrationVisible || isoVisible)"
+            class="twin-legend"
+          >
+            <template v-if="concentrationVisible">
+              <strong>原生浓度 · mg/L · 对数色标</strong>
+              <div class="twin-ramp" :style="{ background: display.gradient }"></div>
+              <div class="twin-ramp-ticks">
+                <span>{{ format(display.valueAt(0)) }}</span
+                ><span>{{ format(display.valueAt(0.5)) }}</span
+                ><span>{{ format(display.valueAt(1)) }}</span>
+              </div>
+            </template>
+            <span v-if="isoVisible" class="twin-isokey">● {{ format(threshold) }} mg/L 等值面</span>
+          </div>
+        </section>
+        <aside class="twin-panel" aria-label="综合三维属性">
+          <section>
+            <h2>显示图层</h2>
+            <div class="twin-layers">
+              <label
+                ><input v-model="surfaceVisible" type="checkbox" :disabled="!run.spatial.surface" />
+                地表</label
+              >
+              <label><input v-model="subsurfaceVisible" type="checkbox" /> 地下</label>
+              <label><input v-model="concentrationVisible" type="checkbox" /> 浓度场</label>
+              <label><input v-model="isoVisible" type="checkbox" /> 等值面</label>
+              <label><input v-model="wellsVisible" type="checkbox" /> 井位</label>
+              <label><input v-model="gridVisible" type="checkbox" /> 计算网格</label>
+            </div>
+            <p v-if="!run.spatial.surface" class="twin-note">
+              参考场景的局部水文模型尚无地表展示映射。可查看独立地下模型。
+            </p>
+            <label class="twin-slider"
+              >地表透明度 <output>{{ Math.round(surfaceOpacity * 100) }}%</output>
+              <input
+                v-model.number="surfaceOpacity"
+                aria-label="地表透明度"
+                type="range"
+                min="0.05"
+                max="1"
+                step="0.01"
+                :disabled="!run.spatial.surface"
+              />
+            </label>
+            <label class="twin-slider"
+              >地下外壳透明度 <output>{{ Math.round(shellOpacity * 100) }}%</output>
+              <input
+                v-model.number="shellOpacity"
+                aria-label="地下外壳透明度"
+                type="range"
+                min="0.02"
+                max="0.6"
+                step="0.01"
+              />
+            </label>
+            <label class="twin-control"
+              >显示下限 (mg/L)
+              <input
+                :value="filterThreshold"
+                type="number"
+                min="0"
+                step="any"
+                @change="setFilterThreshold"
+              />
+            </label>
+            <label class="twin-control"
+              >等值面阈值 (mg/L)
+              <input
+                :value="threshold"
+                type="number"
+                min="0"
+                step="any"
+                @change="setIsoThreshold"
+              />
+            </label>
+            <label class="twin-control"
+              >垂向放大
+              <select v-model.number="verticalScale">
+                <option :value="1">×1</option>
+                <option :value="4">×4</option>
+              </select>
+            </label>
+            <div v-if="mode === 'layered'" class="twin-separation">
+              <label class="twin-slider"
+                >分层间距 <output>{{ separation }} m</output>
+                <input
+                  type="range"
+                  min="0"
+                  max="600"
+                  step="10"
+                  :value="separation"
+                  aria-label="分层间距"
+                  @input="setSeparation(Number($event.target.value))"
+                />
+              </label>
+              <small>Display separation — not physical depth</small>
+            </div>
+          </section>
+          <section>
+            <h2>对象属性</h2>
+            <label class="twin-control"
+              >计算单元
+              <select
+                :value="selected ?? ''"
+                aria-label="综合计算单元"
+                @change="
+                  chooseCell($event.target.value === '' ? null : Number($event.target.value))
+                "
+              >
+                <option value="">选择计算单元</option>
+                <option v-for="id in run.concentration.cell_ids" :key="id" :value="id">
+                  {{ id }}
+                </option>
+              </select>
+            </label>
+            <dl
+              v-if="cell"
+              aria-label="综合原始单元属性"
+              :data-cell-id="cell.cell.id"
+              :data-xyz="JSON.stringify(cell.cell.center)"
+              :data-concentration="cell.concentration"
+            >
+              <dt>cell_id</dt>
+              <dd>{{ selected }}</dd>
+              <dt>Hydro Local (m)</dt>
+              <dd>{{ cell.cell.center.map(format).join(', ') }}</dd>
+              <dt>Render World</dt>
+              <dd>
+                {{
+                  run.spatial.hydroToRender(cell.cell.center, verticalScale).map(format).join(', ')
+                }}
+              </dd>
+              <dt>原始浓度</dt>
+              <dd>{{ cell.concentration }} mg/L</dd>
+              <dt>关联井位</dt>
+              <dd>
+                {{
+                  linkedWells.length
+                    ? linkedWells.map((well) => well.id).join('、')
+                    : '当前运行无关联井位'
+                }}
+              </dd>
+              <template v-for="well in linkedSurface" :key="well.id">
+                <dt>{{ well.id }} Service Local</dt>
+                <dd>{{ well.surface.map(format).join(', ') }} m</dd>
+              </template>
+            </dl>
+            <p v-if="linkedSurface.length" class="twin-note">井位—计算单元示意连接</p>
+          </section>
+          <section>
+            <details class="twin-source">
+              <summary>数据来源与显示变换</summary>
+              <dl>
+                <dt>Run</dt>
+                <dd>{{ runId }}</dd>
+                <dt>浓度 SHA256</dt>
+                <dd>{{ run.artifact.sha256 }}</dd>
+                <dt>模型签名</dt>
+                <dd>{{ run.hydro.payload.model_signature }}</dd>
+                <dt>场景清单</dt>
+                <dd>{{ run.sceneBinding.manifest_sha256 }}</dd>
+                <dt>科学几何</dt>
+                <dd>
+                  {{ run.publication ? '已校验 visualization-v1' : '原生 NPZ 与冻结模型重建' }}
+                </dd>
+                <template v-if="run.spatial.surface">
+                  <dt>地表</dt>
+                  <dd>合成场景原始高程网格 · 局部三角面裁切</dd>
+                  <dt>原始网格间距</dt>
+                  <dd>{{ run.spatial.surface.grid.spacing_m.join(' × ') }} m</dd>
+                  <dt>Render World 原点 XY</dt>
+                  <dd>{{ run.spatial.origin.map(format).join(', ') }} m</dd>
+                  <dt>展示变换</dt>
+                  <dd>
+                    {{ run.spatial.placement.rotation_rad }} rad ·
+                    {{ run.spatial.placement.translation_m.map(format).join(', ') }} m
+                  </dd>
+                  <dt>垂向关系</dt>
+                  <dd>Hydro Local 与 Service Local 各自保留高程，使用展示偏移组合。</dd>
+                </template>
+                <dt>核验及加载</dt>
+                <dd>{{ format(loadMilliseconds) }} ms</dd>
+              </dl>
+              <pre v-if="renderMetrics">{{ JSON.stringify(renderMetrics, null, 2) }}</pre>
+            </details>
+          </section>
+        </aside>
+      </div>
+      <footer
+        class="twin-time"
+        aria-label="综合原生模型时间"
+        :data-run-id="runId"
+        :data-frame-index="frameIndex"
+        :data-model-day="day"
+        :data-model-signature="run.hydro.payload.model_signature"
+        :data-npz-sha256="run.artifact.sha256"
+      >
+        <button type="button" :disabled="frameIndex === 0" @click="goFrame(frameIndex - 1)">
+          上一帧
+        </button>
+        <select
+          aria-label="综合原生浓度帧"
+          :value="frameIndex"
+          @change="goFrame(Number($event.target.value))"
+        >
+          <option v-for="(time, index) in run.concentration.times_day" :key="time" :value="index">
+            #{{ index }} · {{ time }} d
+          </option>
+        </select>
+        <button
+          type="button"
+          :disabled="frameIndex === run.concentration.times_day.length - 1"
+          @click="goFrame(frameIndex + 1)"
+        >
+          下一帧
+        </button>
+        <span
+          >Model day {{ day }} · 相对参考日 {{ relativeDay > 0 ? '+' : ''
+          }}{{ format(relativeDay) }} d</span
+        >
+        <span class="twin-time-origin">原生采样 · {{ run.concentration.times_day.length }} 帧</span>
+      </footer>
+    </template>
+  </div>
+</template>
+
+<style scoped>
+.twin-workspace {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  background: #0b1721;
+  color: #d9e8ef;
+  font-size: 13px;
+}
+.twin-header {
+  height: auto;
+  min-height: 55px;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 8px 16px;
+  background: #132432;
+}
+.twin-header strong {
+  font-size: 15px;
+  white-space: nowrap;
+}
+.twin-header strong span {
+  margin-left: 6px;
+  color: #9ac6d3;
+  font-weight: 500;
+}
+.twin-header label,
+.twin-header nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0;
+}
+.twin-header nav {
+  margin-left: auto;
+}
+.twin-header a {
+  color: #8ddbd5;
+}
+.twin-status {
+  padding: 18px;
+  color: #bfd6e0;
+}
+.twin-tools,
+.twin-time {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 7px 13px;
+  border-bottom: 1px solid #2b4052;
+  background: #101f2b;
+}
+.twin-workspace :is(button, select, input[type='number']) {
+  min-height: 31px;
+  padding: 4px 8px;
+  background: #173044;
+  color: #deebf3;
+  border: 1px solid #365061;
+  border-radius: 5px;
+}
+.twin-workspace button[aria-pressed='true'] {
+  background: #15454b;
+  border-color: #61a8aa;
+  color: #bcfbef;
+}
+.twin-modes,
+.twin-camera {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.twin-camera {
+  margin-left: auto;
+}
+.twin-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(260px, 285px);
+  flex: 1;
+  min-height: 0;
+}
+.twin-stage {
+  display: flex;
+  flex-direction: column;
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+.twin-context,
+.twin-legend {
+  position: absolute;
+  z-index: 1;
+  padding: 9px 11px;
+  border: 1px solid #345062;
+  border-radius: 7px;
+  background: #101f2de8;
+  color: #bbd5e3;
+  pointer-events: none;
+}
+.twin-context {
+  top: 12px;
+  left: 12px;
+}
+.twin-context span {
+  display: block;
+  margin-top: 3px;
+  font-size: 11px;
+}
+.twin-legend {
+  bottom: 13px;
+  right: 13px;
+  min-width: 146px;
+  font-size: 11px;
+}
+.twin-ramp {
+  height: 8px;
+  border-radius: 3px;
+  margin-top: 5px;
+}
+.twin-ramp-ticks {
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
+}
+.twin-isokey {
+  display: block;
+  color: #efbd79;
+  margin-top: 4px;
+}
+.twin-panel {
+  padding: 0;
+  border: 0;
+  border-left: 1px solid #304757;
+  background: #142431;
+  overflow: auto;
+  display: block;
+}
+.twin-panel section {
+  padding: 12px;
+  border-bottom: 1px solid #2c4558;
+}
+.twin-panel h2 {
+  margin: 0 0 8px;
+  color: #e2edf2;
+  font-size: 13px;
+  font-weight: 650;
+}
+.twin-panel label {
+  padding: 3px 0;
+  font-size: 12px;
+}
+.twin-layers {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  margin-bottom: 7px;
+}
+.twin-layers label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.twin-slider {
+  display: grid;
+  grid-template-columns: 1fr auto;
+}
+.twin-slider input {
+  grid-column: 1 / -1;
+  width: 100%;
+}
+.twin-control {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.twin-control :is(input, select) {
+  width: 86px;
+}
+.twin-note,
+.twin-separation small {
+  color: #a1bcd0;
+  font-size: 11px;
+}
+.twin-panel dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px;
+  font-size: 11px;
+}
+.twin-panel dt {
+  color: #9bb8c8;
+}
+.twin-panel dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.twin-source summary {
+  cursor: pointer;
+}
+.twin-source pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 11px;
+}
+.twin-time {
+  border-bottom: 0;
+  border-top: 1px solid #2c4558;
+  font-variant-numeric: tabular-nums;
+}
+.twin-time-origin {
+  margin-left: auto;
+  color: #a9c0cc;
+}
+.screen-reader {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+@media (max-width: 780px) {
+  .twin-layout {
+    grid-template-columns: minmax(0, 1fr) 215px;
+  }
+  .twin-camera {
+    margin-left: 0;
+  }
+  .twin-header nav {
+    margin-left: 0;
+  }
+}
+@media (max-width: 570px) {
+  .twin-workspace {
+    overflow-y: auto;
+  }
+  .twin-layout {
+    grid-template-columns: 1fr;
+    flex: none;
+  }
+  .twin-stage {
+    height: 420px;
+  }
+  .twin-panel {
+    max-height: 340px;
+    border-left: 0;
+    border-top: 1px solid #304757;
+  }
+}
+</style>
