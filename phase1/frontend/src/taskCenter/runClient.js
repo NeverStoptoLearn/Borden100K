@@ -149,16 +149,19 @@ export function observeRun(
   async function poll() {
     if (controller.signal.aborted) return;
     const opts = { signal: controller.signal };
+    let stageProof = false;
     try {
       const row = await io(runEndpoint(initial.run_id), opts);
       apply(row);
       const stages = await io(runEndpoint(initial.run_id) + '/stages', opts);
       for (const stage of stages) sameRun(initial, stage.envelope);
       if (!controller.signal.aborted) onStages(stages);
+      stageProof = true;
     } catch (error) {
       if (!controller.signal.aborted) onError(error);
     }
-    if (!controller.signal.aborted && !terminal(current.status)) timer = setTimeout(poll, delay);
+    if (!controller.signal.aborted && (!terminal(current.status) || !stageProof))
+      timer = setTimeout(poll, stageProof ? delay : Math.max(delay, 1000));
   }
   if (!terminal(initial.status)) {
     try {

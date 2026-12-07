@@ -19,7 +19,13 @@ tests/*
 !tests/sceneClient.test.js
 !src/hydro3d/
 !src/hydro3d/**
+!src/taskCenter/
+!src/taskCenter/**
+!tests/taskCenter*.test.js
 !src/twin3d/
+!src/taskCenter/
+!src/taskCenter/**
+!tests/taskCenter*.test.js
 !src/twin3d/**
 !tests/hydro3d*.test.js
 !tests/twin3d*.test.js

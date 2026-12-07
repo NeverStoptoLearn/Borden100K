@@ -29,6 +29,25 @@ const reviewed = ref(false);
 const freezing = ref(false);
 const submitting = ref(false);
 const health = shallowRef(null);
+const researchPortal = (() => {
+  const configured = import.meta.env.VITE_BORDEN_RESEARCH_PORTAL;
+  if (!configured) return null;
+  try {
+    const host = new URL(configured);
+    if (
+      host.username ||
+      host.password ||
+      !(
+        host.protocol === 'https:' ||
+        (host.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(host.hostname))
+      )
+    )
+      return null;
+    return new URL('/science/?view=twin3d&source=research-v8', host.origin).href;
+  } catch {
+    return null;
+  }
+})();
 const execution = shallowRef(null);
 const error = ref('');
 const runs = shallowRef([]);
@@ -363,7 +382,8 @@ onUnmounted(() => {
     <section v-if="source === 'research'" class="research-source">
       <h1>Borden v8 研究版</h1>
       <p>归档回放与治理评价由原研究服务提供。此工作台使用发行版执行接口。</p>
-      <a href="/science/?view=twin3d&amp;source=research-v8">从研究门户打开原归档</a>
+      <a v-if="researchPortal" :href="researchPortal">从研究门户打开原归档</a>
+      <p v-else>研究门户地址尚未配置。</p>
       <p>research-v2 新任务接入 · BLOCKED</p>
     </section>
     <div v-else class="task-center-layout">
