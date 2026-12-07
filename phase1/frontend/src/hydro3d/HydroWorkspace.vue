@@ -6,13 +6,8 @@ import modelConfig from '../../../../borden3d_config.json';
 import HydroViewport from './HydroViewport.vue';
 import HydroSection from './HydroSection.vue';
 import { buildXZSection } from './section';
-import {
-  bindHydroLink,
-  hydroLinkHref,
-  makeHydroLink,
-  mapWellForHydro,
-  readHydroLink,
-} from './viewLink';
+import { bindHydroLink, makeHydroLink, mapWellForHydro, readHydroLink } from './viewLink';
+import { mapLocateHref, mapReturnHref } from './mapNavigation';
 import { buildHydroGeometry, readHydroCell } from './geometry';
 import { bindHydroWells } from './selection';
 import { loadVisualization } from './visualizationContract';
@@ -218,12 +213,30 @@ const renderedWell = computed(() =>
     ? (selectedWells.value[0] ?? targetWell.value)
     : undefined,
 );
-const mapReturn = computed(() => {
+const mapReturn = mapReturnHref(location.search);
+const syncMapRun = ref(false);
+const syncMapFrame = ref(false);
+const mapWell = computed(() => {
   const replay = data.value;
-  if (!replay) return '/';
-  const wellId = selectedWells.value.find((well) => mapWellForHydro(replay, well.id))?.id ?? null;
-  return hydroLinkHref(makeHydroLink(replay, { wellId, day: time.value }), 'map');
+  if (!replay) return null;
+  for (const { id } of selectedWells.value) {
+    const mapped = mapWellForHydro(replay, id);
+    if (mapped) return mapped;
+  }
+  return null;
 });
+const locateOnMap = computed(() =>
+  mapWell.value
+    ? mapLocateHref(
+        makeHydroLink(data.value, {
+          wellId: mapWell.value.id,
+          day: time.value,
+        }),
+        location.search,
+        { syncRun: syncMapRun.value, syncFrame: syncMapFrame.value },
+      )
+    : null,
+);
 const busy = ref(false);
 const error = ref('');
 const requests = latestRequests();
@@ -780,6 +793,12 @@ onUnmounted(() => requests.cancel());
                 <dt>Run 来源</dt>
                 <dd :title="runId">{{ runId.slice(0, 8) }} · {{ data.profile }}</dd>
               </dl>
+              <div v-if="locateOnMap" class="hydro-map-locate">
+                <a :href="locateOnMap">在地图中定位此井</a>
+                <p class="hydro-note">{{ mapWell.id }} · view_only 展示映射</p>
+                <label><input type="checkbox" v-model="syncMapRun" /> 同步当前地下 Run</label>
+                <label><input type="checkbox" v-model="syncMapFrame" /> 同步当前科学帧</label>
+              </div>
               <details class="hydro-subdetails">
                 <summary>完整坐标</summary>
                 <p class="exact-coordinates">{{ inspection.cell.center.join(' / ') }}</p>
@@ -1181,6 +1200,17 @@ onUnmounted(() => requests.cancel());
   cursor: pointer;
   color: #abc6d6;
   font-size: 12px;
+}
+.hydro-map-locate {
+  margin-top: 12px;
+}
+.hydro-map-locate a {
+  color: var(--accent);
+}
+.hydro-map-locate label {
+  display: block;
+  color: var(--muted);
+  font-size: 11px;
 }
 .hydro-line {
   display: flex;

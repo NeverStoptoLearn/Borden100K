@@ -3,7 +3,7 @@ import {ref,computed,onMounted,onUnmounted,watch} from 'vue';
 import {Deck,OrbitView,COORDINATE_SYSTEM,AmbientLight,DirectionalLight,LightingEffect} from '@deck.gl/core';
 import {PathLayer,PolygonLayer,ScatterplotLayer,TextLayer} from '@deck.gl/layers';
 import {renderIdentity,elevationAt,surfaceTriangles,contourSegments,cityBlocks,concentrationColor,concentrationColumns,squareCells,dataBounds} from './mapGeometry';
-const props=defineProps({decision:Object,planning:Object,display:Object,model:Object,frame:Object,identity:Object,layers:Object,viewMode:{default:'3d'},follow:{default:false},comparisonModel:Object,comparisonFrame:Object,focusedWellId:String});
+const props=defineProps({decision:Object,planning:Object,display:Object,model:Object,frame:Object,identity:Object,layers:Object,viewMode:{default:'3d'},follow:{default:false},comparisonModel:Object,comparisonFrame:Object,focusedWellId:String,restoredCamera:Object});
 const emit=defineEmits(['pick','renderStatus']);const host=ref(),error=ref(''),cameraWellId=ref('');let deck,observer,viewState,cameraTimer,lastFocus='activity',frames=0,disposed=false;
 const EXAGGERATION=4;
 const terrain=computed(()=>props.display?surfaceTriangles(props.display,EXAGGERATION):[]);
@@ -40,6 +40,29 @@ function draw(){if(!deck||!props.display)return;try{renderIdentity(props.model,p
  if(visible.inputVehicles&&!f)items.push(point('input-vehicles',d.vehicles.map(v=>({...v,id:v.vehicle_id,kind:'initial_vehicle',position_m:[v.position_m.x_m,v.position_m.y_m]})),[159,171,174],5));
  deck.setProps({layers:items});error.value='';
  }catch(e){error.value=e.message;deck.setProps({layers:[]});emit('renderStatus',{state:'ERROR',message:e.message});}}
+function captureCamera(){
+ if(!viewState)return null;
+ const {target,zoom,rotationX,rotationOrbit,minZoom,maxZoom}=viewState;
+ return {state:{target:[...target],zoom,rotationX,rotationOrbit,minZoom,maxZoom},mode:lastFocus};
+}
+function applyView(next){
+ viewState=next;
+ deck.setProps({viewState});
+ const actual=captureCamera();
+ host.value.dataset.cameraViewState=JSON.stringify(actual.state);
+ host.value.dataset.focusMode=actual.mode;
+}
+function restoreCamera(saved){
+ lastFocus=saved.mode;
+ cameraWellId.value=lastFocus==='well'?props.focusedWellId??'':'';
+ applyView({...saved.state,target:[...saved.state.target]});
+ draw();
+}
+function initialCamera(){
+ if(!deck||viewState||disposed)return;
+ if(props.restoredCamera)restoreCamera(props.restoredCamera);
+ else fit('activity');
+}
 function fit(mode='activity'){
  if(!props.display||!deck)return;
  let well;
@@ -52,11 +75,23 @@ function fit(mode='activity'){
  else if(mode==='mountain'){const region=props.display.terrain?.regions.find(r=>r.kind==='mountain');if(region)bounds=dataBounds(region.polygon_m,bounds);}
  else if(mode==='pollution'&&props.frame?.concentration?.placement==='synthetic_view_only')bounds=dataBounds(props.frame.concentration.cells.map(c=>c.position_m).filter(Boolean),bounds);
  else if(mode==='activity'){let points=[];const f=props.frame;if(f){points=[...f.paths.planned,...f.paths.actual,...f.paths.replanned].flatMap(p=>p.points_m);points.push(...f.vehicles.map(v=>v.position_m),...f.taskStates.map(t=>t.position_m).filter(Boolean));}if(!points.length)points=(props.model?.roads??props.display.roads).flatMap(r=>r.points_m??r.points);bounds=dataBounds(points,bounds);}
- const w=Math.max(600,bounds[2]-bounds[0]),h=Math.max(600,bounds[3]-bounds[1]),size=host.value.getBoundingClientRect();viewState={target:[(bounds[0]+bounds[2])/2,(bounds[1]+bounds[3])/2,elevationAt(props.display,(bounds[0]+bounds[2])/2,(bounds[1]+bounds[3])/2)*EXAGGERATION+20],zoom:Math.log2(Math.min(size.width/w,size.height/(h*(props.viewMode==='3d'?.82:1)))*.78),rotationX:props.viewMode==='3d'?55:90,rotationOrbit:0,minZoom:-12,maxZoom:3};deck.setProps({viewState});cameraWellId.value=well?.well_id??'';}
+ const w=Math.max(600,bounds[2]-bounds[0]),h=Math.max(600,bounds[3]-bounds[1]),size=host.value.getBoundingClientRect();if(!size.width||!size.height)return;applyView({target:[(bounds[0]+bounds[2])/2,(bounds[1]+bounds[3])/2,elevationAt(props.display,(bounds[0]+bounds[2])/2,(bounds[1]+bounds[3])/2)*EXAGGERATION+20],zoom:Math.log2(Math.min(size.width/w,size.height/(h*(props.viewMode==='3d'?.82:1)))*.78),rotationX:props.viewMode==='3d'?55:90,rotationOrbit:0,minZoom:-12,maxZoom:3});cameraWellId.value=well?.well_id??'';}
 function debug(){if(!deck)return null;return {frames,viewState,layer_ids:deck.props.layers.map(x=>x.id),layer_counts:Object.fromEntries(deck.props.layers.map(x=>[x.id,x.props.data?.length??0])),scenario_time_s:props.frame?.scenario_time_s,concentration_frame_index:props.frame?.concentration?.frame_index,concentration_cells:props.frame?.concentration?.placement==='synthetic_view_only'?concentrationColumns(props.frame.concentration):[],vehicle_positions:props.frame?.vehicles.map(v=>({id:v.vehicle_id,position_m:v.position_m}))??[],identity:props.identity,vehicle_ids:props.frame?.vehicles.map(v=>v.vehicle_id)??[],background_ids:props.frame?.backgroundVehicles?.map(v=>v.vehicle_id)??[],congested_edges:props.frame?.edgeStates?.filter(e=>e.congested).map(e=>e.edge_id)??[],project:(position)=>deck.getViewports()[0].project([...position,z(position,18)]),pick:(x,y)=>deck.pickObject({x,y,radius:4})?.object??null};}
-onMounted(()=>{try{deck=new Deck({parent:host.value,id:'spatiotemporal-deck-canvas',views:new OrbitView({id:'cartesian-map',controller:true,near:.01,far:100}),controller:true,useDevicePixels:Math.min(devicePixelRatio,2),getCursor:({isDragging,isHovering})=>isDragging?'grabbing':isHovering?'pointer':'grab',effects:[new LightingEffect({ambient:new AmbientLight({intensity:1}),sun:new DirectionalLight({direction:[-1,-2,-3],intensity:1.1})})],onViewStateChange:({viewState:next})=>{cameraWellId.value='';viewState=next;deck.setProps({viewState});draw();},onError:e=>{if(disposed)return;error.value=e.message;emit('renderStatus',{state:'ERROR',message:e.message});},onAfterRender:()=>{if(disposed)return;frames++;if(frames===1)emit('renderStatus',{state:'READY',frames});}});observer=new ResizeObserver(()=>{if(deck){deck.setProps({width:'100%',height:'100%'});}});observer.observe(host.value);draw();cameraTimer=setTimeout(()=>{if(!disposed)fit(props.focusedWellId?'well':'activity');},100);if(import.meta.env.DEV)window.__BORDEN_MAP__=()=>debug();}catch(e){error.value=e.message;emit('renderStatus',{state:'ERROR',message:e.message});}});
-watch(()=>[props.display,props.model],()=>{draw();fit(props.focusedWellId?'well':'activity');});
-watch(()=>props.focusedWellId,(id)=>{draw();if(id)fit('well');else cameraWellId.value='';});watch(()=>[props.frame,props.layers,props.comparisonFrame,props.decision],()=>{draw();if(props.follow&&props.frame?.vehicles.length&&viewState){const p=props.frame.vehicles[0].position_m;viewState={...viewState,target:[...p,z(p)]};deck?.setProps({viewState});}},{deep:false});watch(()=>props.viewMode,()=>{if(viewState)fit(lastFocus);});
-onUnmounted(()=>{disposed=true;clearTimeout(cameraTimer);observer?.disconnect();deck?.finalize();deck=null;if(import.meta.env.DEV)delete window.__BORDEN_MAP__;});defineExpose({fit,debug});
+onMounted(()=>{try{deck=new Deck({parent:host.value,id:'spatiotemporal-deck-canvas',views:new OrbitView({id:'cartesian-map',controller:true,near:.01,far:100}),controller:true,useDevicePixels:Math.min(devicePixelRatio,2),getCursor:({isDragging,isHovering})=>isDragging?'grabbing':isHovering?'pointer':'grab',effects:[new LightingEffect({ambient:new AmbientLight({intensity:1}),sun:new DirectionalLight({direction:[-1,-2,-3],intensity:1.1})})],onViewStateChange:({viewState:next})=>{cameraWellId.value='';applyView(next);draw();},onError:e=>{if(disposed)return;error.value=e.message;emit('renderStatus',{state:'ERROR',message:e.message});},onAfterRender:()=>{if(disposed)return;frames++;if(frames===1)emit('renderStatus',{state:'READY',frames});}});observer=new ResizeObserver(()=>{if(deck){deck.setProps({width:'100%',height:'100%'});}});observer.observe(host.value);draw();if(props.restoredCamera)initialCamera();else cameraTimer=setTimeout(initialCamera,100);if(import.meta.env.DEV)window.__BORDEN_MAP__=()=>debug();}catch(e){error.value=e.message;emit('renderStatus',{state:'ERROR',message:e.message});}});
+watch(()=>[props.display,props.model],()=>{draw();initialCamera();});
+watch(()=>props.focusedWellId,(id)=>{draw();if(!id)cameraWellId.value='';});
+watch(()=>[props.frame,props.layers,props.comparisonFrame,props.decision],([frame],[previous])=>{
+ draw();
+ if(frame!==previous&&props.follow&&frame?.vehicles.length&&viewState){
+  const p=frame.vehicles[0].position_m;
+  applyView({...viewState,target:[...p,z(p)]});
+ }
+},{deep:false});
+watch(()=>[props.viewMode,props.restoredCamera],([mode,saved],[previousMode,previousSaved])=>{
+ if(!deck)return;
+ if(saved&&saved!==previousSaved)restoreCamera(saved);
+ else if(viewState&&mode!==previousMode)fit(lastFocus);
+});
+onUnmounted(()=>{disposed=true;clearTimeout(cameraTimer);observer?.disconnect();deck?.finalize();deck=null;if(import.meta.env.DEV)delete window.__BORDEN_MAP__;});defineExpose({fit,debug,captureCamera});
 </script>
 <template><div class="deck-map" ref="host" :data-focused-well="cameraWellId" role="img" aria-label="交通污染应急时空地图"><div v-if="error" class="map-render-error" role="alert">WebGL ERROR · {{error}}</div></div></template>
