@@ -85,8 +85,8 @@ workbench (`/?view=hydro3d`) to inspect the aquifer, native concentration frames
 isosurfaces and a movable cut plane for a successful run. See the
 [3D workbench guide](docs/development/hydro3d-mvp.md).
 
-Open the [integrated 3D workbench](docs/development/twin3d-v2.0.1.md)
-(`/?view=twin3d`) to explore the local synthetic terrain, linked wells and
+Open the [integrated 3D workbench](docs/development/twin3d-v2.0.2.md)
+(`/?view=twin3d`) to explore the local synthetic terrain, engineering roads, linked wells and
 native groundwater concentration in a single scene.
 
 ## Project layout
