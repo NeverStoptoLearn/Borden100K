@@ -36,10 +36,12 @@ const props = defineProps({
   gridVisible: Boolean,
   contoursVisible: Boolean,
   groundAsset: { type: String, default: null },
+  relatedEdge: { type: String, default: null },
+  snapshotVehicles: { type: Array, default: () => [] },
   selected: { type: Number, default: null },
 });
 
-const emit = defineEmits(['select', 'select-asset', 'metrics', 'failure']);
+const emit = defineEmits(['select', 'select-asset', 'select-vehicle', 'metrics', 'failure']);
 const host = ref(null);
 const compass = ref(null);
 const labelLeaders = ref(null);
@@ -57,6 +59,9 @@ const pointer = new T.Vector2();
 const worldPoint = new T.Vector3();
 const inverse = new T.Matrix4();
 let scene, renderer, camera, controls, resize, surfaceGroup, hydroGroup, surface, hydro, links;
+let vehicleGroup, vehicleShape, vehicleMaterial;
+const vehicleMeshes = new Map();
+const visibleVehicles = ref(0);
 let width = 0;
 let height = 0;
 let pending = 0;
@@ -285,11 +290,14 @@ function updateSelection() {
 
 function styleEngineering() {
   if (!surface) return;
-  updateEngineering(surface.objects, {
+  const state = {
     xray: props.mode === 'xray',
     selected: props.groundAsset,
     wellsVisible: props.wellsVisible,
-  });
+    relatedEdge: props.relatedEdge,
+  };
+  updateEngineering(surface.objects, state);
+  surface.batch?.update(state);
 }
 
 function arrange() {
@@ -328,6 +336,29 @@ function arrange() {
   redraw();
 }
 
+function placeSnapshotVehicles() {
+  if (!vehicleGroup) return;
+  for (const object of vehicleMeshes.values()) object.visible = false;
+  visibleVehicles.value = 0;
+  const [x0, y0, x1, y1] = props.spatial.surface.bounds;
+  for (const row of props.snapshotVehicles) {
+    const [x, y] = row.position_m;
+    if (x < x0 || x > x1 || y < y0 || y > y1) continue;
+    if (!vehicleMeshes.has(row.vehicle_id)) {
+      const marker = new T.Mesh(vehicleShape, vehicleMaterial);
+      marker.userData.vehicleId = row.vehicle_id;
+      marker.renderOrder = 11;
+      vehicleMeshes.set(row.vehicle_id, marker);
+      vehicleGroup.add(marker);
+    }
+    const marker = vehicleMeshes.get(row.vehicle_id);
+    marker.position.fromArray(props.spatial.surfaceToRender([x, y, 4]));
+    marker.visible = true;
+    visibleVehicles.value++;
+  }
+  redraw();
+}
+
 function updateLayers() {
   if (!hydro) return;
   const xray = props.mode === 'xray';
@@ -338,7 +369,9 @@ function updateLayers() {
   if (surface) {
     const opacity = xray ? Math.min(props.surfaceOpacity, 0.18) : props.surfaceOpacity;
     surface.patch.material.opacity = props.mode === 'surface' ? opacity : Math.min(opacity, 0.82);
-    surface.contour.visible = props.contoursVisible;
+    surface.contour.visible =
+      props.spatial.surface.renderTerrain !== false && props.contoursVisible;
+    if (vehicleMaterial) vehicleMaterial.opacity = xray ? 0.55 : 1;
     styleEngineering();
   }
   for (const [index, face] of hydro.shell.entries()) {
@@ -372,6 +405,8 @@ function boundsFor(target) {
   if (target === 'selection') {
     const asset = surfaceMode.value && surface?.objects.get(props.groundAsset);
     if (asset?.node.visible) bounds.union(new T.Box3().setFromObject(asset.node));
+    const roadBounds = surfaceMode.value && surface?.batch?.localBounds(props.groundAsset);
+    if (roadBounds) bounds.union(roadBounds.clone().applyMatrix4(surfaceGroup.matrixWorld));
     const cell = hydro.cells.find((item) => item.id === props.selected);
     if (cell && hydroMode.value)
       bounds.union(cell.box.clone().applyMatrix4(hydroGroup.matrixWorld));
@@ -477,11 +512,22 @@ function pick(event) {
     pickWell(wellHit.well);
     return;
   }
+  if (surfaceMode.value) {
+    const vehicle = raycaster.intersectObjects(
+      [...vehicleMeshes.values()].filter((mesh) => mesh.visible),
+      false,
+    )[0];
+    if (vehicle) {
+      emit('select-vehicle', vehicle.object.userData.vehicleId);
+      return;
+    }
+  }
   const asset = pickEngineering(
     raycaster,
     surface?.objects,
     surfaceMode.value,
     props.mode === 'surface',
+    surface?.batch,
   );
   if (asset) {
     emit('select-asset', asset);
@@ -532,6 +578,16 @@ onMounted(() => {
     hydroGroup.matrixAutoUpdate = false;
     const linksGroup = group(scene, 'CouplingGroup');
     surface = buildSurface(surfaceGroup, props.spatial);
+    if (props.spatial.surface?.renderTerrain === false) {
+      vehicleGroup = group(surfaceGroup, 'AcceptedSnapshotVehicles');
+      vehicleShape = new T.BoxGeometry(12, 8, 8);
+      vehicleMaterial = new T.MeshStandardMaterial({
+        color: '#e4b466',
+        transparent: true,
+        depthWrite: false,
+      });
+      placeSnapshotVehicles();
+    }
     hydro = buildSubsurface(hydroGroup, props.geometry);
     links = buildLinks(linksGroup, props.spatial.wells);
     camera = new T.PerspectiveCamera(40, 1, 0.1, 100000);
@@ -560,7 +616,8 @@ watch(
   () => [props.values, props.display, props.threshold, props.filterThreshold, props.isoVisible],
   updateValues,
 );
-watch(() => [props.selected, props.groundAsset], updateSelection);
+watch(() => [props.selected, props.groundAsset, props.relatedEdge], updateSelection);
+watch(() => props.snapshotVehicles, placeSnapshotVehicles);
 watch(
   () => [
     props.surfaceOpacity,
@@ -597,6 +654,10 @@ onUnmounted(() => {
   renderer?.domElement.removeEventListener('pointerdown', beginPick);
   renderer?.domElement.removeEventListener('pointerup', pick);
   disposeScene(scene);
+  if (vehicleGroup && !vehicleMeshes.size) {
+    vehicleShape.dispose();
+    vehicleMaterial.dispose();
+  }
   renderer?.dispose();
   renderer?.forceContextLoss();
   renderer?.domElement.remove();
@@ -618,12 +679,22 @@ onUnmounted(() => {
           ).length
         : 0
     "
+    :data-static-vehicles="surfaceMode ? visibleVehicles : 0"
     :data-subsurface-visible="hydroMode"
     :data-vertical-scale="verticalScale"
   >
     <div class="twin-orientation">
       <canvas ref="compass" width="84" height="72" aria-label="渲染方向 东、北、上"></canvas>
-      <span>{{ spatial.surface ? 'SERVICE LOCAL' : 'HYDRO LOCAL' }} · m</span>
+      <span
+        >{{
+          spatial.surface?.renderTerrain === false
+            ? 'UTM 17N'
+            : spatial.surface
+              ? 'SERVICE LOCAL'
+              : 'HYDRO LOCAL'
+        }}
+        · m</span
+      >
     </div>
     <svg class="twin-label-leaders" aria-hidden="true">
       <path ref="labelLeaders" />

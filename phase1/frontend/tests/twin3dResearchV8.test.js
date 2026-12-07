@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { Group, Raycaster, Vector3 } from 'three';
 import { researchArchive } from '../src/hydro3d/researchHydro';
 import {
   verifyAcceptedFrame,
@@ -7,6 +8,7 @@ import {
 } from '../src/twin3d/adapters/researchV8';
 import { verifyResearchPlacement } from '../src/twin3d/adapters/researchPlacement';
 import { buildResearchSpatial } from '../src/twin3d/spatial';
+import { buildSurface, disposeScene, pickEngineering } from '../src/twin3d/renderScene';
 
 const key = researchArchive;
 const translation = [500000, 4900000];
@@ -143,6 +145,22 @@ describe('pinned research data adapter', () => {
     expect([point[0], point[2]]).toEqual([local[0], local[2]]);
     expect(local[1]).toBe(-40);
     expect(spatial.surfaceToRender([500010, 4900020, 0], 220)[1] - point[1]).toBeCloseTo(220);
+    const parent = new Group();
+    const surface = buildSurface(parent, spatial);
+    parent.updateMatrixWorld(true);
+    const road = [...spatial.assets.values()].find((row) => row.asset_type === 'road');
+    const triangle = road.geometry.triangles[0];
+    const position = [0, 1, 2].map(
+      (axis) => triangle.reduce((sum, point) => sum + point[axis], 0) / 3,
+    );
+    const ray = new Raycaster(
+      new Vector3(...spatial.surfaceToRender(position)).add(new Vector3(0, 100, 0)),
+      new Vector3(0, -1, 0),
+    );
+    expect(surface.batch.localBounds(road.asset_id).isEmpty()).toBe(false);
+    expect(pickEngineering(ray, surface.objects, true, true, surface.batch)).toBe(road.asset_id);
+    expect(pickEngineering(ray, surface.objects, false, true, surface.batch)).toBeNull();
+    disposeScene(parent);
     expect(() =>
       buildResearchSpatial(
         geometry,
