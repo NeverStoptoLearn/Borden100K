@@ -113,6 +113,30 @@ class TaskReleaseTests(unittest.TestCase):
                     Worker(None).pipeline('unused', {}, {})
                 execute.assert_not_called()
 
+    def test_capacity_rejection_persists_terminal_status_and_original_diagnostic(self):
+        from unittest.mock import patch
+
+        from phase1.backend.store import Store
+        from phase1.backend.worker import Worker
+
+        request = json.loads(
+            (ROOT / 'schemas/examples/run_request.json').read_text(encoding='utf8')
+        )
+        ident = request['run_id']
+        with tempfile.TemporaryDirectory() as t, patch.dict(os.environ):
+            os.environ.pop('BORDEN_RELEASE_MAINTENANCE_SMOKE', None)
+            store = Store(t)
+            store.submit(request, {})
+            with patch('phase1.backend.worker.execute') as execute:
+                self.assertTrue(Worker(store).once())
+                execute.assert_not_called()
+            row = json.loads(store.job(ident)['body'])
+            self.assertEqual(row['status'], 'failed')
+            self.assertEqual(row['error']['code'], 'INVALID_INPUT')
+            self.assertIn('STORAGE_CAPACITY_BLOCKED', row['error']['message'])
+            diagnostic = json.loads((Path(t) / 'runs' / ident / 'error.json').read_text())
+            self.assertEqual(diagnostic['error']['code'], 'STORAGE_CAPACITY_BLOCKED')
+
     def test_catalog_genesis_is_not_an_arbitrary_version_bypass(self):
         from phase1.backend.core import Problem
         from phase1.backend.store import Store

@@ -6,12 +6,22 @@ import { bindHydroLink } from '../../hydro3d/viewLink';
 import { loadVisualization } from '../../hydro3d/visualizationContract';
 import { buildTwinSpatial } from '../spatial';
 
-export async function loadReleaseTwin(id, { scene, link, signal }) {
+export async function loadReleaseTwin(
+  id,
+  { scene, link, signal, allowVisualizationFailure = false },
+) {
   const replay = await loadHydroRun(id, { signal, expectedScene: scene });
   const navigation = link ? bindHydroLink(link, replay) : null;
   const geometry = buildHydroGeometry(modelConfig, replay.profile, replay.concentration);
   const wells = bindHydroWells(replay, geometry);
-  const publication = await loadVisualization(replay, geometry, { signal });
+  let publication = null;
+  let publicationError = null;
+  try {
+    publication = await loadVisualization(replay, geometry, { signal });
+  } catch (error) {
+    if (!allowVisualizationFailure || signal?.aborted) throw error;
+    publicationError = error.message;
+  }
   const spatial = buildTwinSpatial(replay, geometry, wells);
   const colorMax = replay.concentration.C.reduce(
     (previous, row) => row.reduce((maximum, value) => Math.max(maximum, value), previous),
@@ -23,6 +33,7 @@ export async function loadReleaseTwin(id, { scene, link, signal }) {
     geometry,
     wells,
     publication,
+    publicationError,
     spatial,
     colorMax: colorMax || 1,
     identity: {

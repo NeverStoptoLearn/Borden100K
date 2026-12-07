@@ -47,7 +47,7 @@ export function evaluationReport({
     decision_sha256: dataset.record?.decision_sha256 ?? null,
   });
   return {
-    format: 'borden-v8-evaluation-v1',
+    format: archive.release ? 'borden-phase1-evaluation-v1' : 'borden-v8-evaluation-v1',
     context: archive.context,
     reference: details(pair.left),
     treated: details(pair.right),
@@ -65,7 +65,9 @@ export function evaluationReport({
     selected_cell_series: wells,
     definitions: {
       reduction: 'reference minus treated; negative is local increase',
-      mass: '1e-3 × sum(C mg/L × native pore water m3), dissolved kg',
+      mass: archive.release
+        ? '1e-3 × sum(C mg/L × cell m3 × frozen model porosity), dissolved kg'
+        : '1e-3 × sum(C mg/L × native pore water m3), dissolved kg',
       volume: 'sum(finite-volume cell m3 for raw C ≥ threshold)',
       pore_volume: 'same criterion summed over native pore water m3',
       relative_concentration_floor_mg_L: concentrationFloor,

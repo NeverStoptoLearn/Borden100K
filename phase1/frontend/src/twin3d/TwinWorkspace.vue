@@ -2,11 +2,12 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef } from 'vue';
 import TwinViewport from './TwinViewport.vue';
 import { loadReleaseTwin } from './adapters/releaseAdapter';
+import { releaseReplay } from './adapters/releaseReplay';
 import { loadResearchSnapshot, loadResearchTwin } from './adapters/researchV8';
 import { createDisplayScale } from '../hydro3d/displayScale';
 import { readHydroCell } from '../hydro3d/geometry';
 import { hydroLinkHref, makeHydroLink, mapWellForHydro, readHydroLink } from '../hydro3d/viewLink';
-import { defaultReplayRun, modeLabel } from '../runSelection';
+import { defaultReplayRun, modeLabel, modeOfRun } from '../runSelection';
 import { identity, latestRequests, requestJSON } from '../sceneClient';
 import { dataBounds } from '../mapGeometry';
 import { roadStatus } from './assets/registry';
@@ -18,6 +19,7 @@ const props = defineProps({ search: { type: String, default: '' }, from: String 
 const emit = defineEmits(['open-evaluation']);
 const launchQuery = new URLSearchParams(props.search);
 const researchMode = launchQuery.get('source') === 'research-v8';
+const dynamicRequested = launchQuery.get('release_dynamic') === '1';
 const replay = shallowRef(null);
 const snapshotFrame = computed(() => replay.value?.accepted ?? run.value?.snapshotFrame);
 const researchSeconds = computed(
@@ -34,7 +36,7 @@ const runs = ref([]);
 const run = shallowRef(null);
 const releaseFrame = ref(0);
 const frameIndex = computed(() =>
-  researchMode
+  researchMode || replay.value
     ? (snapshotFrame.value?.nativeIndex ?? run.value?.initialFrameIndex ?? 0)
     : releaseFrame.value,
 );
@@ -144,11 +146,15 @@ const stageTask = computed(
     taskStates.value.find(({ assignment }) => assignment.cell_id === selected.value) ??
     taskStates.value[0],
 );
-const nativeTimes = computed(() => run.value?.archiveMetadata?.view.times_s ?? []);
+const nativeTimes = computed(
+  () => run.value?.dynamicReplay?.nativeTimes ?? run.value?.archiveMetadata?.view.times_s ?? [],
+);
 const horizon = computed(() => nativeTimes.value.at(-1) ?? 0);
 const events = computed(() => replayEvents(run.value?.business ?? [], horizon.value));
-const deploymentEnd = computed(() =>
-  Math.max(0, ...(run.value?.business ?? []).map(({ event }) => event.pump_start_s)),
+const deploymentEnd = computed(
+  () =>
+    run.value?.dynamicReplay?.trafficEnd ??
+    Math.max(0, ...(run.value?.business ?? []).map(({ event }) => event.pump_start_s)),
 );
 const groundStatus = computed(() =>
   activeAsset.value?.asset_type === 'road'
@@ -247,6 +253,10 @@ const setFilterThreshold = (event) => changeThreshold(event, filterThreshold);
 
 async function selectRun(link = null) {
   const tx = requests.begin();
+  playback?.dispose();
+  playback = null;
+  replay.value = null;
+  selectedVehicle.value = null;
   const id = runId.value;
   const scene = versions.value.find((row) => row.scenario_version === version.value);
   busy.value = Boolean(id);
@@ -258,25 +268,45 @@ async function selectRun(link = null) {
   if (!id || !scene) return;
   const started = performance.now();
   try {
-    const replay = await loadReleaseTwin(id, { scene, link, signal: tx.signal });
+    const result = await loadReleaseTwin(id, { scene, link, signal: tx.signal });
     if (!tx.current()) return;
-    const { navigation, spatial } = replay;
+    const { navigation, spatial } = result;
     releaseFrame.value =
       navigation?.frameIndex ??
       Math.max(
         0,
-        replay.concentration.times_day.findLastIndex(
-          (time) => time <= replay.axis.reference_model_day,
+        result.concentration.times_day.findLastIndex(
+          (time) => time <= result.axis.reference_model_day,
         ),
       );
     selected.value = navigation?.well?.cellId ?? null;
     mode.value = spatial.surface ? 'combined' : 'subsurface';
     orientation.value = 'iso';
-    const observedTrafficEnd = [...(replay.samples ?? []), ...(replay.tasks ?? [])].reduce(
+    const observedTrafficEnd = [...(result.samples ?? []), ...(result.tasks ?? [])].reduce(
       (end, row) => Math.max(end, row.event_time_s ?? row.pump_stop_s ?? 0),
       0,
     );
-    run.value = { ...replay, observedTrafficEnd };
+    const dynamicReplay =
+      dynamicRequested && modeOfRun(result.status) !== 'no_pump' ? releaseReplay(result) : null;
+    run.value = {
+      ...result,
+      observedTrafficEnd,
+      dynamicReplay,
+      business: dynamicReplay?.business ?? [],
+    };
+    if (dynamicReplay) {
+      playback = replayClock({
+        identity: result.identity,
+        initial: dynamicReplay.frame(0),
+        horizon: dynamicReplay.horizon,
+        boundaries: [...new Set(events.value.map((row) => row.seconds))],
+        load: dynamicReplay.frame,
+        update: (state) => {
+          replay.value = state;
+        },
+      });
+      playback.setWindow(dynamicReplay.trafficEnd);
+    }
     loadMilliseconds.value = performance.now() - started;
   } catch (cause) {
     if (tx.current()) error.value = cause.message;
@@ -350,6 +380,7 @@ onMounted(async () => {
       return;
     }
     const link = readHydroLink(props.search);
+    if (dynamicRequested && !link) throw Error('动态回放需要已验证的运行链接');
     const catalog = await requestJSON('/api/v1/scene-catalog', { signal: tx.signal });
     if (!tx.current()) return;
     if (catalog.catalog_version !== 'dual-scenes-v1') throw Error('无法识别场景目录');
@@ -532,7 +563,9 @@ function openEvaluation() {
               run.spatial.surface
                 ? researchMode
                   ? 'UTM 17N · view_only · DISPLAY-ONLY SURFACE'
-                  : 'Synthetic · view_only · ' + run.spatial.georeferenceStatus
+                  : run.dynamicReplay
+                    ? 'Service Local · view_only'
+                    : 'Synthetic · view_only · ' + run.spatial.georeferenceStatus
                 : 'Hydro Local · 独立地下视图'
             }}</span>
             <span>{{ run.profile }} · {{ run.geometry.cells.length }} 个有效单元</span>
@@ -785,8 +818,11 @@ function openEvaluation() {
             </dl>
             <p v-if="linkedSurface.length" class="twin-note">井位—计算单元示意连接</p>
           </section>
-          <section v-if="taskStates.length" aria-label="研究方案业务对象">
-            <h2>归档任务与车辆</h2>
+          <section
+            v-if="taskStates.length"
+            :aria-label="researchMode ? '研究方案业务对象' : '运行任务与车辆'"
+          >
+            <h2>{{ researchMode ? '归档任务与车辆' : '运行任务与车辆' }}</h2>
             <dl
               v-for="{
                 assignment,
@@ -868,7 +904,7 @@ function openEvaluation() {
               <dd>{{ row.sample_time_s }} s · {{ snapshotFrame.vehicleSampling }}</dd>
               <dt>SUMO 原坐标</dt>
               <dd>{{ row.sumoPosition.map(format).join(', ') }} m</dd>
-              <dt>UTM 17N</dt>
+              <dt>{{ researchMode ? 'UTM 17N' : 'Service Local' }}</dt>
               <dd>{{ row.position_m.map(format).join(', ') }} m</dd>
               <dt>位置范围</dt>
               <dd v-if="!inLocalRange(row.position_m, run.spatial.surface?.bounds)">
@@ -955,6 +991,7 @@ function openEvaluation() {
       <ReplayTimeline
         v-if="replay"
         :state="replay"
+        :release="!researchMode"
         :native-times="nativeTimes"
         :events="events"
         :horizon="horizon"
@@ -975,12 +1012,12 @@ function openEvaluation() {
         :data-model-signature="run.hydro?.payload.model_signature"
         :data-npz-sha256="run.artifact.sha256"
         :data-source-type="run.identity.source_type"
-        :data-requested-seconds="researchMode ? researchSeconds : undefined"
+        :data-requested-seconds="replay ? researchSeconds : undefined"
         :data-accepted-seconds="snapshotFrame?.acceptedSeconds"
         :data-sample-seconds="snapshotFrame?.sampleSeconds"
         :data-sampling-lag="snapshotFrame?.samplingLag"
       >
-        <template v-if="researchMode && (snapshotFrame || run.business.length)">
+        <template v-if="replay || (researchMode && run.business.length)">
           <span>请求 {{ researchSeconds }} s</span>
           <span>接受 {{ snapshotFrame?.acceptedSeconds ?? '—' }} s</span>
           <span>NPZ 采样 {{ snapshotFrame?.sampleSeconds ?? '—' }} s · #{{ frameIndex }}</span>

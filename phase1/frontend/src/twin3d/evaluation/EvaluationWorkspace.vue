@@ -8,6 +8,7 @@ import { replayClock } from '../replay/researchPlayback';
 import { replayEvents, taskAtFrame } from '../replay/replayEvents';
 import { loadEvaluationArchive, readEvaluationFrame } from './comparisonAdapter';
 import { buildPair } from './comparisonContract';
+import { loadReleaseComparison, releaseComparisonFrame } from './releaseComparison';
 import EvaluationCharts from './EvaluationCharts.vue';
 import SolutionTable from './SolutionTable.vue';
 import {
@@ -52,7 +53,8 @@ const orientations = [
   { id: 'front', label: '正视' },
   { id: 'side', label: '侧视' },
 ];
-const label = (id) => (id === 'baseline' ? '无处置基线' : id);
+const label = (id) =>
+  id === 'baseline' ? '无处置基线' : archive.value?.release ? '处置 ' + id.slice(0, 8) : id;
 const number = (value, digits = 6) =>
   Number(value).toLocaleString('en-US', {
     maximumFractionDigits: digits,
@@ -148,8 +150,10 @@ const tasks = computed(() => pair.value?.right.business ?? []);
 const horizon = computed(() => archive.value?.context.horizon ?? 0);
 const events = computed(() => replayEvents(tasks.value, horizon.value));
 const nativeTimes = computed(() => pair.value?.clock.map((row) => row.seconds) ?? []);
-const deploymentEnd = computed(() =>
-  Math.max(0, ...tasks.value.map(({ event }) => event.pump_start_s)),
+const deploymentEnd = computed(
+  () =>
+    archive.value?.dynamic?.trafficEnd ??
+    Math.max(0, ...tasks.value.map(({ event }) => event.pump_start_s)),
 );
 const taskStates = computed(() =>
   frame.value && pair.value
@@ -202,7 +206,11 @@ async function selectPair(leftId, rightId, seconds = frame.value?.acceptedSecond
     if (!left || !right || left === right) throw Error('请选择两组不同的已验证结果');
     const next = buildPair(left, right);
     const started = performance.now();
-    const first = await readEvaluationFrame(source, next, seconds, { signal: load.signal });
+    const loadFrame = (time, signal) =>
+      source.release
+        ? releaseComparisonFrame(source, next, time)
+        : readEvaluationFrame(source, next, time, { signal });
+    const first = await loadFrame(seconds, load.signal);
     if (!load.current()) return;
     playback?.dispose();
     range.value = null;
@@ -214,7 +222,7 @@ async function selectPair(leftId, rightId, seconds = frame.value?.acceptedSecond
       horizon: source.context.horizon,
       boundaries: [...new Set(events.value.map((row) => row.seconds))],
       interval: 300,
-      load: (t, signal) => readEvaluationFrame(source, next, t, { signal }),
+      load: loadFrame,
       update: (state) => {
         replay.value = state;
       },
@@ -232,9 +240,20 @@ onMounted(async () => {
   const load = txs.begin();
   try {
     const query = new URLSearchParams(props.search);
-    if (query.getAll('source').length !== 1 || query.get('source') !== 'research-v8')
-      throw Error('请选择 v8 研究归档');
-    const result = await loadEvaluationArchive({ signal: load.signal });
+    const source = query.get('source');
+    if (query.getAll('source').length !== 1 || !['research-v8', 'phase1-v1'].includes(source))
+      throw Error('请选择有效评价来源');
+    if (
+      source === 'phase1-v1' &&
+      ['target_run', 'baseline_run'].some((key) => query.getAll(key).length !== 1)
+    )
+      throw Error('处置和基线各需要一个 Run UUID');
+    const result =
+      source === 'phase1-v1'
+        ? await loadReleaseComparison(query.get('target_run'), query.get('baseline_run'), {
+            signal: load.signal,
+          })
+        : await loadEvaluationArchive({ signal: load.signal });
     if (!load.current()) return;
     archive.value = result;
     const seconds = Number(query.get('seconds'));
@@ -322,8 +341,11 @@ async function selectFromTable(id) {
   <main class="evaluation" aria-label="地下水治理评价" :data-ready="Boolean(pair && frame)">
     <header class="evaluation-header">
       <strong>Borden100K <span>治理评价</span></strong>
-      <span class="archive-label">Borden v8 · 48 小时评价</span>
-      <a href="/science/?view=twin3d&amp;source=research-v8" @click="returnToReplay"
+      <span class="archive-label">{{
+        archive?.release ? 'phase1-v1 · 共同原生帧评价' : 'Borden v8 · 48 小时评价'
+      }}</span>
+      <a v-if="archive?.release" href="/?view=task-center">任务工作台</a>
+      <a v-else href="/science/?view=twin3d&amp;source=research-v8" @click="returnToReplay"
         >返回动态回放</a
       >
     </header>
@@ -437,7 +459,9 @@ async function selectFromTable(id) {
             <div class="evaluation-scene-label">
               <strong>{{ panel.title }}</strong
               ><span>共同原生采样 {{ common.seconds }} s</span>
-              <span v-if="panel.canvasMode === 'combined'">UTM 17N · 地面展示映射</span>
+              <span v-if="panel.canvasMode === 'combined'"
+                >{{ archive.release ? 'Service Local' : 'UTM 17N' }} · 地面展示映射</span
+              >
             </div>
             <div class="evaluation-scale">
               <div>
@@ -620,6 +644,11 @@ async function selectFromTable(id) {
             <details>
               <summary>归档身份与验证</summary>
               <p>{{ archive.context.run_id }} · {{ archive.context.model_build.engine_id }}</p>
+              <p v-if="archive.release">
+                无处置 Run {{ archive.context.baseline_run_id }} · 发布物理窗
+                {{ archive.context.published_evaluation_days.join('–') }} d · 比较从交通参考日
+                {{ archive.context.referenceDay }} d 开始。
+              </p>
               <p v-for="item in [pair.left, pair.right]" :key="item.provenance.id">
                 {{ label(item.provenance.id) }} <code>{{ item.provenance.npz_sha256 }}</code>
               </p>
@@ -678,6 +707,7 @@ async function selectFromTable(id) {
           :tasks="tasks"
         />
         <SolutionTable
+          v-if="!archive.release"
           :solutions="archive.solutions"
           :excluded="archive.excluded"
           :current="pair.right.provenance.id"
@@ -688,6 +718,7 @@ async function selectFromTable(id) {
       <ReplayTimeline
         :inert="pending"
         :state="replay"
+        :release="Boolean(archive.release)"
         :events="events"
         :native-times="nativeTimes"
         :horizon="horizon"

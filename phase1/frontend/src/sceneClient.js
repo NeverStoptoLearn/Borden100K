@@ -66,6 +66,12 @@ export async function requestJSON(url, { signal, body, fetcher = fetch, headers 
       : {}),
   });
   const value = await response.json();
-  if (!response.ok) throw Error(value.error?.message ?? `HTTP ${response.status}`);
+  if (!response.ok) {
+    throw Object.assign(Error(value.error?.message ?? `HTTP ${response.status}`), {
+      status: response.status,
+      code: value.error?.code,
+      retryable: value.error?.retryable,
+    });
+  }
   return value;
 }

@@ -8,6 +8,7 @@ const props = defineProps({
   horizon: { type: Number, required: true },
   deploymentEnd: { type: Number, required: true },
   tasks: { type: Array, required: true },
+  release: Boolean,
 });
 const emit = defineEmits(['play', 'pause', 'seek', 'speed', 'window']);
 const decimal = ref('');
@@ -45,7 +46,7 @@ function exact() {
 <template>
   <section
     class="replay"
-    aria-label="研究归档动态回放"
+    :aria-label="release ? '发行版运行动态回放' : '研究归档动态回放'"
     :data-playing="state.playing"
     :data-busy="state.busy"
   >
@@ -77,8 +78,8 @@ function exact() {
         :value="state.end"
         @change="emit('window', Number($event.target.value))"
       >
-        <option :value="deploymentEnd">应急部署窗口</option>
-        <option :value="horizon">完整评价窗口</option>
+        <option :value="deploymentEnd">{{ release ? '交通与处置窗口' : '应急部署窗口' }}</option>
+        <option :value="horizon">{{ release ? '参考日后的原生物理窗口' : '完整评价窗口' }}</option>
       </select>
       <form class="replay-seek" @submit.prevent="exact">
         <input

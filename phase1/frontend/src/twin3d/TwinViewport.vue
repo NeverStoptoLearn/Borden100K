@@ -599,7 +599,7 @@ onMounted(() => {
     hydroGroup.matrixAutoUpdate = false;
     const linksGroup = group(scene, 'CouplingGroup');
     surface = buildSurface(surfaceGroup, props.spatial);
-    if (props.spatial.surface?.renderTerrain === false) {
+    if (props.spatial.surface && props.business.length) {
       dispatch = buildDispatch(surfaceGroup, props.spatial, props.business);
       updatePumps = buildPumpMarkers(surfaceGroup, props.spatial, props.business);
       updateDispatch();

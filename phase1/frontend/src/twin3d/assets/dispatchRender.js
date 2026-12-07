@@ -29,12 +29,17 @@ export function buildDispatch(root, spatial, business) {
   const layer = group(root, 'AcceptedDispatch');
   const vehicles = new Map();
   const { bounds } = spatial.surface;
-  const project = (p, height) => spatial.surfaceToRender([p[0], p[1], height]);
-  const planPoints = business.flatMap(({ route }) =>
-    route.slice(1).flatMap((next, i) => {
-      const segment = clipLine(route[i], next, bounds);
-      return segment ? segment.flatMap((point) => project(point, 2.4)) : [];
-    }),
+  const project = (p, height) => {
+    const [x, y, elevation] = spatial.surface.atSurface?.(p) ?? [...p, 0];
+    return spatial.surfaceToRender([x, y, elevation + height]);
+  };
+  const planPoints = business.flatMap(({ route, routeSegments }) =>
+    (routeSegments ?? (route ? [route] : [])).flatMap((points) =>
+      points.slice(1).flatMap((next, i) => {
+        const segment = clipLine(points[i], next, bounds);
+        return segment ? segment.flatMap((point) => project(point, 2.4)) : [];
+      }),
+    ),
   );
   const planGeometry = new T.BufferGeometry().setAttribute(
     'position',
